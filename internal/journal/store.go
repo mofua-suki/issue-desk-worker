@@ -110,40 +110,46 @@ type Record struct {
 	Branch                       string               `json:"branch"`
 	// Nil is an older, uncaptured journal. Empty records that this job had no
 	// prior branch; persisting a hold must not manufacture continuation evidence.
-	ContinuationBranch   *string            `json:"continuationBranch,omitempty"`
-	Tree                 string             `json:"tree"`
-	TargetBase           string             `json:"targetBase,omitempty"`
-	Base                 string             `json:"base"`
-	Head                 string             `json:"head"`
-	PRCreationAttempted  bool               `json:"prCreationAttempted,omitempty"`
-	PR                   int64              `json:"pr"`
-	Provider             string             `json:"provider"`
-	Session              string             `json:"session"`
-	Runs                 int                `json:"runs"`                           // Started generations by the intake's formula, plus the two counts below.
-	ReportCompletionRuns int                `json:"reportCompletionRuns,omitempty"` // Included in Runs for limits; excluded when classifying automatic starts.
-	UnansweredRuns       int                `json:"unansweredRuns,omitempty"`       // Unanswered starts beyond the interrupted allowance; counted like the above.
-	ReviewReworkRuns     int                `json:"reviewReworkRuns,omitempty"`     // Reimplementations after an independent review held the change; counted like the above.
-	ExcludedGenerations  []int              `json:"excludedGenerations,omitempty"`  // Generations whose failure was not the implementation's fault.
-	ResumedGenerations   []int              `json:"resumedGenerations,omitempty"`   // Generations the intake counted in implementationResumes.
-	ResumesSeen          int                `json:"resumesSeen,omitempty"`
-	OpenRun              int                `json:"openRun,omitempty"` // The started run that has not returned an answer yet.
-	OpenRunGeneration    int                `json:"openRunGeneration,omitempty"`
-	OpenRunEpoch         int64              `json:"openRunEpoch,omitempty"`
-	RejectedStart        *RejectedStart     `json:"rejectedStart,omitempty"`
-	InterruptedRuns      int                `json:"interruptedRuns,omitempty"` // Starts taken back because no answer ever came.
-	ReviewHolds          int                `json:"reviewHolds"`
-	ReviewHead           string             `json:"reviewHead"`
-	Result               json.RawMessage    `json:"implementationResult"`
-	Review               json.RawMessage    `json:"review"`
-	FollowupProposals    []FollowupProposal `json:"followupProposals,omitempty"`
-	PreviousResult       json.RawMessage    `json:"previousImplementationResult,omitempty"`
-	PreviousReview       json.RawMessage    `json:"previousReview,omitempty"`
-	FixedTestFailures    int                `json:"fixedTestFailures,omitempty"`
-	Test                 json.RawMessage    `json:"test"`
-	ControllerAllowed    []string           `json:"controllerAllowed"`
-	ControllerChanges    []json.RawMessage  `json:"controllerChanges,omitempty"`
-	FinalState           json.RawMessage    `json:"finalState"`
-	FinalReportEpoch     int64              `json:"finalReportEpoch,omitempty"`
+	ContinuationBranch     *string             `json:"continuationBranch,omitempty"`
+	Tree                   string              `json:"tree"`
+	Recovery               *WorkspaceRecovery  `json:"workspaceRecovery,omitempty"`
+	PendingRecovery        *WorkspaceRecovery  `json:"pendingWorkspaceRecovery,omitempty"`
+	RetryTreeGeneration    *int                `json:"retryTreeGeneration,omitempty"`
+	RetiredRetryTrees      []int               `json:"retiredRetryTrees,omitempty"`
+	RetiredRecoveryResults []json.RawMessage   `json:"retiredRecoveryResults,omitempty"`
+	RetiredRecoveries      []WorkspaceRecovery `json:"retiredWorkspaceRecoveries,omitempty"`
+	TargetBase             string              `json:"targetBase,omitempty"`
+	Base                   string              `json:"base"`
+	Head                   string              `json:"head"`
+	PRCreationAttempted    bool                `json:"prCreationAttempted,omitempty"`
+	PR                     int64               `json:"pr"`
+	Provider               string              `json:"provider"`
+	Session                string              `json:"session"`
+	Runs                   int                 `json:"runs"`                           // Started generations by the intake's formula, plus the two counts below.
+	ReportCompletionRuns   int                 `json:"reportCompletionRuns,omitempty"` // Included in Runs for limits; excluded when classifying automatic starts.
+	UnansweredRuns         int                 `json:"unansweredRuns,omitempty"`       // Unanswered starts beyond the interrupted allowance; counted like the above.
+	ReviewReworkRuns       int                 `json:"reviewReworkRuns,omitempty"`     // Reimplementations after an independent review held the change; counted like the above.
+	ExcludedGenerations    []int               `json:"excludedGenerations,omitempty"`  // Generations whose failure was not the implementation's fault.
+	ResumedGenerations     []int               `json:"resumedGenerations,omitempty"`   // Generations the intake counted in implementationResumes.
+	ResumesSeen            int                 `json:"resumesSeen,omitempty"`
+	OpenRun                int                 `json:"openRun,omitempty"` // The started run that has not returned an answer yet.
+	OpenRunGeneration      int                 `json:"openRunGeneration,omitempty"`
+	OpenRunEpoch           int64               `json:"openRunEpoch,omitempty"`
+	RejectedStart          *RejectedStart      `json:"rejectedStart,omitempty"`
+	InterruptedRuns        int                 `json:"interruptedRuns,omitempty"` // Starts taken back because no answer ever came.
+	ReviewHolds            int                 `json:"reviewHolds"`
+	ReviewHead             string              `json:"reviewHead"`
+	Result                 json.RawMessage     `json:"implementationResult"`
+	Review                 json.RawMessage     `json:"review"`
+	FollowupProposals      []FollowupProposal  `json:"followupProposals,omitempty"`
+	PreviousResult         json.RawMessage     `json:"previousImplementationResult,omitempty"`
+	PreviousReview         json.RawMessage     `json:"previousReview,omitempty"`
+	FixedTestFailures      int                 `json:"fixedTestFailures,omitempty"`
+	Test                   json.RawMessage     `json:"test"`
+	ControllerAllowed      []string            `json:"controllerAllowed"`
+	ControllerChanges      []json.RawMessage   `json:"controllerChanges,omitempty"`
+	FinalState             json.RawMessage     `json:"finalState"`
+	FinalReportEpoch       int64               `json:"finalReportEpoch,omitempty"`
 	// ReportRefusedEpoch is the epoch whose unsent report the intake refused as lease lost; it is not resent.
 	ReportRefusedEpoch int64 `json:"reportRefusedEpoch,omitempty"`
 	// GenerationTrigger is why the current implementation generation started (see execution.generation_trigger.go).

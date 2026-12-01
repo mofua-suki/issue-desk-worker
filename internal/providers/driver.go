@@ -141,7 +141,9 @@ func Call(ctx context.Context, r Request) (answer Answer, callErr error) {
 	}
 	answer.Transient = err == nil && transientFailure(r.Settings.Provider, result)
 	answer.Elapsed = result.Elapsed
-	answer.Session = stream.session
+	if stream.session != "" || r.Settings.Provider != "antigravity" {
+		answer.Session = stream.session
+	}
 	answer.Outcome = "completed"
 	if err := callFailure(&answer, r, result, err, stream.callbackErr); err != nil {
 		return answer, err

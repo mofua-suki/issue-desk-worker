@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"issue-desk-worker/internal/cause"
+	"time"
+
+	"issue-desk-worker/internal/process"
 )
 
 // TargetIncluded checks the fetched target branch against the actual worktree HEAD.
@@ -53,7 +56,13 @@ var ErrWorkspaceUncommitted = errors.New("作業ツリーに未コミットの�
 
 // CheckTargetClean distinguishes uncommitted changes from a failed status check.
 func (w *Workspace) CheckTargetClean(ctx context.Context) error {
-	out, err := w.Config.Run(ctx, w.Tree, "status", "--porcelain", "-z", "--untracked-files=all")
+	var out process.Result
+	var err error
+	if w.Config.ReadOnlyStatus {
+		out, err = w.Config.Local(ctx, w.Tree, 5*time.Minute, "status", "--porcelain", "-z", "--untracked-files=all")
+	} else {
+		out, err = w.Config.Run(ctx, w.Tree, "status", "--porcelain", "-z", "--untracked-files=all")
+	}
 	if err != nil || out.Code != 0 {
 		return cause.New("作業ツリーの状態を確認できません", err)
 	}

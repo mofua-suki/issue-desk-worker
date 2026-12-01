@@ -38,6 +38,7 @@ func TestAppFilesCannotEscapeAfterCheckout(t *testing.T) {
 }
 func TestLiveResultRejectsSecretsRawDataAndUnknownFields(t *testing.T) {
 	for _, raw := range []string{
+		`{"pass":true,"summary":"abcdefghijklmnopqrstuvwxyz123456","metrics":{},"failures":[]}`,
 		`{"pass":true,"summary":"https://example.test/?secret=abc","metrics":{},"failures":[]}`,
 		`{"pass":true,"summary":"ok","metrics":{},"failures":[],"image":"base64"}`,
 		`{"pass":true,"summary":"ok","metrics":{},"failures":[{"target":"x","reason":"failure"}]}`,

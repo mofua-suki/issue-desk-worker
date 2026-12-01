@@ -45,6 +45,7 @@ func liveFailure(reason string) liveResult {
 }
 
 var unsafeLiveText = regexp.MustCompile(`(?i)[\x00-\x1f\x7f-\x{009f}]|data:|base64|iVBORw0KGgo|/9j/|R0lGOD|<img|\b(?:bytes|thumbnail|password|authorization|credential|secret|token)\b|\b(?:idk_|idh_|sk-)|https?:|[?&][^\s=]+\s*=|[A-Za-z0-9+/=_-]{32,}|\\x[0-9a-f]{2}|\x{fffd}`)
+var unsafeLiveArgument = regexp.MustCompile(`(?i)[\x00-\x1f\x7f-\x{009f}]|data:|base64|iVBORw0KGgo|/9j/|R0lGOD|<img|\b(?:bytes|thumbnail|password|authorization|credential|secret|token)\b|\b(?:idk_|idh_|sk-)|https?:|[?&][^\s=]+\s*=|[A-Za-z0-9+=_-]{32,}|\\x[0-9a-f]{2}|\x{fffd}`)
 
 func safeLiveText(s string) bool { return !unsafeLiveText.MatchString(s) }
 func validateLive(raw []byte) (liveResult, error) {
@@ -141,7 +142,7 @@ func (r *Runtime) runLiveChecks(ctx context.Context) error {
 			return liveFailure("not_allowed")
 		}
 		for _, arg := range job.Command {
-			if arg == "" || len(arg) > 1000 || strings.ContainsAny(arg, "\r\n\x00") || !safeLiveText(arg) {
+			if arg == "" || len(arg) > 1000 || strings.ContainsAny(arg, "\r\n\x00") || unsafeLiveArgument.MatchString(arg) {
 				return liveFailure("not_allowed")
 			}
 		}

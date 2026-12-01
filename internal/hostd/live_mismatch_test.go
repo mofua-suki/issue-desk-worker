@@ -79,3 +79,72 @@ func TestLiveCheckReportsMismatchAndRunFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveCheckLongAbsolutePath(t *testing.T) {
+	command := []string{"/usr/local/bin/issue-desk-live-check"}
+	runs, result := runArgumentCheck(t, command)
+	if runs != 1 || !result.Pass || result.Summary != "正常" {
+		t.Fatalf("runs=%d result=%+v", runs, result)
+	}
+}
+
+func TestLiveCheckRejectsUnsafeArguments(t *testing.T) {
+	for name, arg := range map[string]string{
+		"credential":          "idk_example",
+		"long value":          "abcdefghijklmnopqrstuvwxyz123456",
+		"long path component": "/usr/local/abcdefghijklmnopqrstuvwxyz123456/check",
+		"url":                 "https://example.test",
+		"control":             "bad\targument",
+	} {
+		t.Run(name, func(t *testing.T) {
+			runs, result := runArgumentCheck(t, []string{"approved", arg})
+			if runs != 0 || result.Pass || len(result.Failures) != 1 || result.Failures[0].Reason != "not_allowed" {
+				t.Fatalf("runs=%d result=%+v", runs, result)
+			}
+		})
+	}
+}
+
+func runArgumentCheck(t *testing.T, command []string) (int, liveResult) {
+	t.Helper()
+	home := t.TempDir()
+	commit := strings.Repeat("a", 40)
+	var result liveResult
+	posted := false
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "live-check-next"):
+			json.NewEncoder(w).Encode(map[string]any{"job": map[string]any{"id": 7, "repo": "owner/project", "commit": commit, "host": "test", "command": command, "timeoutSeconds": 10}})
+		case strings.HasSuffix(req.URL.Path, "live-check-result"):
+			var body livePending
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			result = body.Result
+			posted = true
+			w.Write([]byte("{}"))
+		default:
+			t.Error("unexpected endpoint", req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	runs := 0
+	r := &Runtime{Config: Configuration{URL: server.URL, Host: "test", Home: home, LiveChecks: []LiveCheck{{Repo: "owner/project", Path: home, Command: command, TimeoutSeconds: 10}}}, HTTP: server.Client(), token: "idh_" + strings.Repeat("a", 43), Now: time.Now, Run: func(_ context.Context, name string, args []string, _ process.Options) (process.Result, error) {
+		if name == "git" {
+			return process.Result{Started: true, Out: commit + "\n"}, nil
+		}
+		runs++
+		if name != command[0] || len(args) != len(command)-1 {
+			t.Errorf("unexpected command: %s %v", name, args)
+		}
+		return process.Result{Started: true, Out: `{"pass":true,"summary":"正常","metrics":{},"failures":[]}`}, nil
+	}}
+	if err := r.runLiveChecks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !posted {
+		t.Fatal("result was not posted")
+	}
+	return runs, result
+}

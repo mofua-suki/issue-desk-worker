@@ -31,6 +31,7 @@ type WorkspaceCleaner struct {
 	Executor       *Executor
 	next           int
 	nextRequest    int
+	recoveryCursor map[int64]int
 	nextBranchRepo int
 	branchCursor   string
 	keptBranches   map[string]bool
@@ -84,6 +85,10 @@ func (c *WorkspaceCleaner) Cleanup(ctx context.Context, eligible []string) {
 		}
 		r := *record
 		if !cleanupComplete(&r) || !slices.ContainsFunc(eligible, func(repo string) bool { return strings.EqualFold(repo, r.Repo) }) {
+			continue
+		}
+		if r.Recovery != nil || r.PendingRecovery != nil || r.RetryTreeGeneration != nil || len(r.RetiredRecoveries) > 0 || len(r.RetiredRetryTrees) > 0 {
+			attempts += c.cleanupRecoveredJob(ctx, config, r, workspaceCleanupLimit-attempts)
 			continue
 		}
 		exists, err := gitwork.CleanupWorkspaceExists(config, r.Repo, r.ID, r.Tree)
