@@ -651,3 +651,57 @@ func TestPermissionHoldResultLimits(t *testing.T) {
 	}
 
 }
+
+// lease を失った epoch の未送信の最終結果は、記録を残したまま次の起動から送り直さない。
+// 同じ epoch は二度と現行に戻らず、起動のたびに同じ拒否を受けるため。
+// 後でこの仕事を新しい lease で受け取れば、その epoch の報告は送る。
+func TestRecoverStopsResendingLeaseLostReport(t *testing.T) {
+	store, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	posts := map[string]int{}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Epoch int64 `json:"epoch"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		posts[fmt.Sprint(body.Epoch)]++
+		if body.Epoch == 8 {
+			w.WriteHeader(409)
+			_, _ = w.Write([]byte(`{"code":"lease_lost"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	api, err := intake.New(configBootstrap(server.URL), "idk_"+strings.Repeat("a", 43), server.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{Store: store, API: api}
+	r := &journal.Record{ID: 4, Epoch: 8, Stage: "review", Head: strings.Repeat("a", 40), Result: json.RawMessage(`{}`)}
+	if _, err := e.finish(r, "held", "review_held", "保留", nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := e.Recover(context.Background()); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+	}
+	saved, err := store.Load(4)
+	if err != nil || saved.FinalReported || !hasJSON(saved.FinalState) || posts["8"] != 1 {
+		t.Fatalf("saved=%+v err=%v posts=%v", saved, err, posts)
+	}
+	saved.Epoch, saved.FinalReportEpoch = 9, 0
+	if err := store.Save(saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if reported, _ := store.Load(4); posts["9"] != 1 || !reported.FinalReported {
+		t.Fatalf("new epoch: posts=%v saved=%+v", posts, reported)
+	}
+}

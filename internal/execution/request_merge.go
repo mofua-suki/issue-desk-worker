@@ -336,7 +336,8 @@ func (m *requestedMerge) recheckAfterTest() (bool, map[string]any, error) {
 // PR at the candidate as mergeable.
 func (m *requestedMerge) pushCandidate() (bool, map[string]any, error) {
 	e, ctx, r, p, w := m.e, m.turnCtx, m.r, m.p, m.w
-	if m.candidate != m.head {
+	pushed := m.candidate != m.head
+	if pushed {
 		out, err := w.Config.Run(ctx, w.Tree, "push", "origin", "HEAD:refs/heads/"+w.Branch)
 		if err != nil || out.Code != 0 {
 			if ctx.Err() != nil {
@@ -349,7 +350,16 @@ func (m *requestedMerge) pushCandidate() (bool, map[string]any, error) {
 			return true, mergeFailed("PRブランチへのpushに失敗しました", pushDiagnostic(e, reason)), nil
 		}
 	}
-	// Gitea may need time to recompute mergeability after the push.
+	// Right after a push, Gitea still reports the head branch's new commit with
+	// the status checked for the previous head, until its push task marks the
+	// PR as checking; a merge in that window is refused with 405. The merge base
+	// is written by the check, or by the push task after it marks the PR as
+	// checking, and the followed candidate contains the tested base, so a
+	// mergeable read with that merge base follows the push.
+	wait := e.mergeRetryWait
+	if wait == nil {
+		wait = waitTransient
+	}
 	for attempt := 0; attempt < 60; attempt++ {
 		current, err := e.Gitea.Pull(ctx, r.Repo, p.Number)
 		if err != nil {
@@ -359,14 +369,17 @@ func (m *requestedMerge) pushCandidate() (bool, map[string]any, error) {
 			if current.Head.SHA != m.head && current.Head.SHA != m.candidate {
 				return true, refusal("push後にPRのheadが変わりました"), nil
 			}
-		} else if current.Mergeable {
+		} else if current.Mergeable && (!pushed || current.MergeBase == m.testedBase) {
 			return false, nil, nil
 		}
-		select {
-		case <-ctx.Done():
-			return true, nil, ctx.Err()
-		case <-time.After(time.Second):
+		if err := wait(ctx, time.Second); err != nil {
+			return true, nil, err
 		}
+	}
+	// A base that no longer contains the tested base never yields that merge
+	// base; it returns the request to run again like any moved base.
+	if moved, err := m.baseMoved(); moved {
+		return true, nil, err
 	}
 	return true, mergeFailed("push後のPRのhead・マージ可能性を確認できません", ""), nil
 }
@@ -412,21 +425,7 @@ func (m *requestedMerge) merge() (map[string]any, error) {
 	if err := e.saveRequest(progress); err != nil {
 		return nil, err
 	}
-	// マージの成否は読み直しで決める。エラーでも応答が失われただけでマージ済みの場合がある。
-	if mergeErr := e.Gitea.Merge(ctx, r.Repo, p.Number, candidate); mergeErr != nil {
-		progress.MergeError = mergeErrorReason(e, mergeErr)
-		if err := e.saveRequest(progress); err != nil {
-			return nil, withMergeError(err, progress.MergeError)
-		}
-	}
-	actual, err := e.Gitea.Pull(m.ctx, r.Repo, p.Number)
-	if err != nil {
-		return nil, withMergeError(err, progress.MergeError)
-	}
-	ancestor := func(mergeCommit string) (bool, error) {
-		return mergeCommitDescendsFrom(m.ctx, w, candidate, mergeCommit)
-	}
-	return mergeOutcome(actual, p.Number, r.Repo, m.branch, m.repo.DefaultBranch, candidate, "マージ後のPRの結果を確認できません", progress.MergeError, ancestor)
+	return m.mergeWithTransientRetry()
 }
 
 func mergeCommitDescendsFrom(ctx context.Context, w *gitwork.Workspace, head, commit string) (bool, error) {

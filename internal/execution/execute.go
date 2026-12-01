@@ -48,16 +48,28 @@ func (e *Executor) execute(ctx context.Context, job intake.Job, fence func(conte
 			return intake.State{}, err
 		}
 		if err := e.resetRetryBase(ctx, d, saved); err != nil {
-			return intake.State{}, err
+			// Unknown Git failures may be transport failures. Only classify a
+			// known local failure as a hold, preserving retries for the rest.
+			if strings.HasPrefix(err.Error(), "実行したGit操作（") && (transientGitFailure(err) || !strings.Contains(strings.ToLower(err.Error()), "no space left on device")) {
+				return intake.State{}, err
+			}
+			reason := "再試行の準備に失敗しました"
+			if errors.Is(err, gitwork.ErrLocalRetryBranchExists) {
+				reason = gitwork.ErrLocalRetryBranchExists.Error()
+			}
+			return prestartHold(ctx, fence, err, e.prestartReason(reason, err))
 		}
 		retrySaved = saved
 	}
 
 	if !info.Permissions.Push || info.Empty {
-		return intake.State{}, errors.New("リポジトリの既定ブランチまたは書込権限を確認できません")
+		return prestartHold(ctx, fence, errors.New("リポジトリの既定ブランチまたは書込権限を確認できません"), "リポジトリの既定ブランチまたは書込権限を確認できません")
 	}
 	r, freshJournal, err := e.loadJobRecord(d, retrySaved)
 	if err != nil {
+		if retrySaved == nil {
+			return intake.State{}, prestartError(err, "保存済み仕事を読み込めません")
+		}
 		return intake.State{}, err
 	}
 	defer func() {
@@ -85,7 +97,7 @@ func (e *Executor) execute(ctx context.Context, job intake.Job, fence func(conte
 	if (r.Stage == "done" || !r.FinalReported) && hasJSON(r.FinalState) && r.Generation == d.Generation && !pendingExecutionReport {
 		var out intake.State
 		if json.Unmarshal(r.FinalState, &out) != nil {
-			return intake.State{}, errors.New("完了記録が不正です")
+			return intake.State{}, prestartError(errors.New("完了記録が不正です"), "完了記録を読み込めません")
 		}
 		if err := boundFinalResult(job.LeaseEpoch, &out); err != nil {
 			return intake.State{}, err
@@ -212,24 +224,24 @@ func (e *Executor) loadExecutionTarget(ctx context.Context, job intake.Job, d *D
 		return t, err
 	}
 	if err := e.attachInstructions(d); err != nil {
-		return t, err
+		return t, prestartError(err, "実行指示を読み込めません")
 	}
 	repository, err := e.Config.Repository(d.Repo)
 	if err != nil {
-		return t, err
+		return t, prestartError(err, "リポジトリ設定を確認できません")
 	}
 	d.Provider = e.Config.ProviderFor(d.Provider, repository)
 	saved, err := e.Store.Load(d.ID)
 	if err != nil {
-		return t, err
+		return t, prestartError(err, "保存済み仕事を読み込めません")
 	}
 	info, err := e.Gitea.Repo(ctx, d.Repo)
 	if err != nil {
-		return t, err
+		return t, prestartError(err, "リポジトリを読み込めません")
 	}
 	issue, err := e.Gitea.Issue(ctx, d.Repo, d.Issue)
 	if err != nil {
-		return t, err
+		return t, prestartError(err, "Issueを読み込めません")
 	}
 	if saved != nil && (saved.Repo != d.Repo || saved.Issue != d.Issue) {
 		return t, errors.New("保存済み仕事の対象が一致しません")
@@ -246,7 +258,7 @@ func (e *Executor) resumeSavedMerge(ctx context.Context, job intake.Job, d Descr
 	}
 	merged, readErr := e.matchingMergedPull(ctx, d, saved, defaultBranch)
 	if readErr != nil && !publicationCandidate {
-		return intake.State{}, true, readErr
+		return intake.State{}, true, prestartError(readErr, "保存済み公開を確認できません")
 	}
 	if !merged {
 		return intake.State{}, false, nil
@@ -254,7 +266,7 @@ func (e *Executor) resumeSavedMerge(ctx context.Context, job intake.Job, d Descr
 	if saved.Stage == "done" && hasJSON(saved.FinalState) && !saved.ExecutionReportPending {
 		var out intake.State
 		if json.Unmarshal(saved.FinalState, &out) != nil {
-			return intake.State{}, true, errors.New("保存済み完了記録が不正です")
+			return intake.State{}, true, prestartError(errors.New("保存済み完了記録が不正です"), "完了記録を読み込めません")
 		}
 		if err := boundFinalResult(job.LeaseEpoch, &out); err != nil {
 			return intake.State{}, true, err

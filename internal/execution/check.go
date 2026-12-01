@@ -35,8 +35,18 @@ func Check(ctx context.Context, config Configuration, executable string) error {
 	if err := verifyRuntimeVolume(config.RuntimeDir); err != nil {
 		return err
 	}
-	if err := providers.Preflight(ctx, config.Codex, config.Claude); err != nil {
+	antigravity := ""
+	if config.Antigravity != nil {
+		antigravity = config.Antigravity.Command
+	}
+	reports, err := providers.SelectedPreflightReport(ctx, config.Codex, config.Claude, antigravity, config.SelectedProviders)
+	if err != nil {
 		return err
+	}
+	for _, report := range reports {
+		if reason, ok := report["reason"]; ok {
+			fmt.Fprintf(os.Stderr, "%v: %v\n", report["cli"], reason)
+		}
 	}
 	e := &Executor{Config: config, Executable: executable}
 	return e.VerifyIsolation(ctx)

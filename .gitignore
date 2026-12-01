@@ -4,3 +4,4 @@
 /private/
 /runtime/
 *.token
+/.tmp/

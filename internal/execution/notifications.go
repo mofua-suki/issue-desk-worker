@@ -389,7 +389,7 @@ func (e *Executor) discardNotification(n notification) error {
 	saved.Stage = "discarded"
 	return e.saveNotification(saved)
 }
-func (e *Executor) resultNotice(ctx context.Context, r *journal.Record, epoch int64, state intake.State) (intake.State, error) {
+func (e *Executor) resultNotice(ctx context.Context, r *journal.Record, epoch int64, state intake.State, prestart bool) (intake.State, error) {
 	var result map[string]json.RawMessage
 	if json.Unmarshal(state.Result, &result) != nil || result == nil {
 		return state, nil
@@ -412,7 +412,7 @@ func (e *Executor) resultNotice(ctx context.Context, r *journal.Record, epoch in
 	// A reused merge report follows the new lease. The notice keeps the
 	// original epoch in its marker across retries.
 	carriedMerge := state.Status == "merged" && epoch != r.Epoch
-	if pending || hadPending || carriedMerge {
+	if !prestart && (pending || hadPending || carriedMerge) {
 		if err := boundFinalResult(epoch, &state); err != nil {
 			return intake.State{}, err
 		}

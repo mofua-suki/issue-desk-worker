@@ -19,7 +19,7 @@ import (
 // This is the shipped provider output shape, including the four kinds reported
 // for common issue 4553. improvementSpecs is added only by the Worker.
 func minorReview4553() json.RawMessage {
-	raw := json.RawMessage(`{"decision":"approve","summary":"軽微な指摘のみ","breaking":false,"tooLarge":false,"findings":["回帰の軽微な指摘","改善A","改善B","受入条件の軽微な指摘"],"findingKinds":["regression","other","other","acceptance"],"findingSeverities":["minor","minor","minor","minor"],"findingSpecs":[{"group":"regression","problem":"回帰の軽微な指摘","expected":"元の動作を保つ","test":"回帰テストを実行"},{"group":"other","problem":"改善A","expected":"Aを改善","test":"Aのテスト"},{"group":"other","problem":"改善B","expected":"Bを改善","test":"Bのテスト"},{"group":"acceptance","problem":"受入条件の軽微な指摘","expected":"表示を改善","test":"表示のテスト"}],"followups":[],"followupSpecs":[],"improvements":["既存の改善"],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":["追加確認"]}`)
+	raw := json.RawMessage(`{"decision":"approve","summary":"軽微な指摘のみ","breaking":false,"tooLarge":false,"findings":["回帰の軽微な指摘","改善A","改善B","受入条件の軽微な指摘"],"findingKinds":["regression","other","other","acceptance"],"findingSeverities":["minor","minor","minor","minor"],"findingSpecs":[{"group":"regression","problem":"回帰の軽微な指摘","expected":"元の動作を保つ","test":"回帰テストを実行"},{"group":"other","problem":"改善A","expected":"Aを改善","test":"Aのテスト"},{"group":"other","problem":"改善B","expected":"Bを改善","test":"Bのテスト"},{"group":"acceptance","problem":"受入条件の軽微な指摘","expected":"表示を改善","test":"表示のテスト"}],"followups":[],"improvements":["既存の改善"],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":["追加確認"]}`)
 	var review Review
 	_ = json.Unmarshal(raw, &review)
 	for i := range review.FindingSpecs {
@@ -216,7 +216,7 @@ func TestReviewDecisionRetainsBlockingBoundaries(t *testing.T) {
 }
 
 func TestExternalCheckOnlyFixedReviewDecision(t *testing.T) {
-	const raw = `{"decision":"approve","summary":"外部DBの接続は未確認","breaking":false,"tooLarge":false,"findings":[],"findingKinds":[],"findingSeverities":[],"findingSpecs":[],"followups":[],"followupSpecs":[],"improvements":["外部DBとの接続は実装PCでは未確認。配備後に接続試験を行う"],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":[],"recordOnly":[]}`
+	const raw = `{"decision":"approve","summary":"外部DBの接続は未確認","breaking":false,"tooLarge":false,"findings":[],"findingKinds":[],"findingSeverities":[],"findingSpecs":[],"followups":[],"improvements":["外部DBとの接続は実装PCでは未確認。配備後に接続試験を行う"],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":[],"recordOnly":[]}`
 	for _, tc := range []struct {
 		decision string
 		approved bool

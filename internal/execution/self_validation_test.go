@@ -90,21 +90,11 @@ func TestUnfinishedSelfValidationPipeline(t *testing.T) {
 					if !req.Policy.ReadOnly || req.Review || req.Session != "implementation-session" || req.Settings.Provider != "codex" {
 						t.Fatal("補完の隔離が失われた", req)
 					}
-					for _, want := range []string{"テスト実行", "禁止", "検証未完了だけ", "tests.status=not_run", "fixed_test_by_controller", "実際に観測した不合格"} {
-						if !strings.Contains(req.Prompt, want) {
-							t.Fatalf("補完指示不足: %s", want)
-						}
-					}
 					return providers.Answer{Session: req.Session, JSON: unfinishedValidationReport("completed")}, nil
 				}
 				a, err := base(ctx, req)
 				if !req.Review {
 					normal++
-					for _, want := range []string{"自主検証に根拠のない短い時間制限", "tests.status=not_run", "固定テストはコントローラーが実行"} {
-						if !strings.Contains(req.Prompt, want) {
-							t.Fatalf("実際の実装呼出しに指示なし: %s", want)
-						}
-					}
 					a = conversationAnswer(t, req, a)
 					if repair && normal == 1 {
 						if err := os.Remove(filepath.Join(req.Policy.Tree, "feature.txt")); err != nil {

@@ -26,6 +26,8 @@ journalの`continuationBranch`は、前generationまたは停止済みjournalか
 
 ## 保留結果と確認項目
 
+必須の継続で作業ツリーを開けない場合は、leaseと中断状態を確認しながら短い間隔で最大3回試す。開設に失敗した場合は実行を中断し、現行epochに既存の障害分類と固定診断を報告する。継続の保留には固定検証の結果を載せない。
+
 保留は`held`、`holdReason=review_held`で返し、`view.continuationHead.cause`に固定の理由コードを載せる。`requiredHead`は配布されたHeadSHAが有効な形式の場合にその値を示し、すべての解決済み候補の一覧ではない。`checkedHead`と`source`は失敗した照合対象とその出所を示し、対象を特定できない場合は空のheadと未確認の出所を示す。要約には理由コード、不足内容、再開条件を含める。GitやPR取得の未検査の出力・エラー本文、不正なheadの原文を保留理由へ流さない。
 
 運用で確認する値は、配布descriptorのjob・repo・Issue・generation・branch・headSha・pr、起動前journalの対応項目とretry指示・適用印、当時の照合参照と実HEAD、実行プロセス版である。受付の配布・保留記録、Workerの照合結果、AI呼出しを区別する。短い終了時間や保留の要約だけをAI呼出しの証拠にせず、後から取得した枝の先頭を当時の値として扱わない。

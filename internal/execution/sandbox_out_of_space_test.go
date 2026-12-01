@@ -12,15 +12,15 @@ import (
 func TestSandboxOutOfSpaceFromErrno(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err  error
-		want bool
+		want string
 	}{
-		"ENOSPC":   {fmt.Errorf("書き込めません: %w", syscall.ENOSPC), true},
-		"EDQUOT":   {fmt.Errorf("書き込めません: %w", syscall.EDQUOT), true},
-		"ほかのerrno": {fmt.Errorf("書き込めません: %w", syscall.EACCES), false},
+		"ENOSPC":   {fmt.Errorf("書き込めません: %w", syscall.ENOSPC), "no_space"},
+		"EDQUOT":   {fmt.Errorf("書き込めません: %w", syscall.EDQUOT), "disk_quota"},
+		"ほかのerrno": {fmt.Errorf("書き込めません: %w", syscall.EACCES), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := sandboxOutOfSpace(process.Result{}, tc.err); got != tc.want {
-				t.Fatalf("got %v", got)
+				t.Fatalf("got %q", got)
 			}
 		})
 	}

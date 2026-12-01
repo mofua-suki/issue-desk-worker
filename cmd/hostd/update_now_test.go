@@ -231,3 +231,25 @@ func TestHostdCheckWhileLockedStillChecksCredentials(t *testing.T) {
 		t.Fatalf("ロック中の待ちになりません: %v %q", err, out)
 	}
 }
+
+// 打ち間違えたサブコマンドなどの位置引数は、周期処理を走らせずに終了コード2で断る。
+// flag は最初の位置引数で解析を止めるので、後ろの --config が読まれず、既定の設定で
+// 本番の周期処理が走ってしまうため。
+func TestHostdRejectsUnknownPositionalArguments(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "hostd")
+	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
+	// 既定の設定（実行ファイルの隣の config.json）があっても読まない。
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"update-noww", "--config", filepath.Join(dir, "missing.json")}, {"--check", "extra"}} {
+		out, err := exec.Command(binary, args...).CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(string(out), "知らない引数です") {
+			t.Fatalf("%v: %v %q", args, err, out)
+		}
+	}
+}

@@ -65,10 +65,10 @@ func appendContext(values ...string) string {
 	return s
 }
 
-func checkContext(t *testing.T, a Answer, max, last, calls int64) {
+func checkContext(t *testing.T, a Answer, max, total, calls int64) {
 	t.Helper()
 	u := a.Usage
-	if u.ContextMaxTokens == nil || *u.ContextMaxTokens != max || u.ContextTotalTokens == nil || *u.ContextTotalTokens != last || u.Calls == nil || *u.Calls != calls {
+	if u.ContextMaxTokens == nil || *u.ContextMaxTokens != max || u.ContextTotalTokens == nil || *u.ContextTotalTokens != total || u.Calls == nil || *u.Calls != calls {
 		t.Fatalf("context: %+v", u)
 	}
 }
@@ -78,10 +78,30 @@ func TestCallCodexContextNewSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkContext(t, a, 300, 200, 3)
+	checkContext(t, a, 300, 600, 3)
 	if *a.Usage.Input != 7 || *a.Usage.Output != 2 || *a.Usage.Cached != 1 {
 		t.Fatal(a.Usage)
 	}
+}
+
+// 使用量の更新で同じ計測が繰り返された行（total_token_usage が前の行と同じ）は、文脈の合計に数えない。
+// 再開した会話では、再開前の累計の繰り返しも数えない（受付の集計と同じ定義）。
+func TestCallCodexContextSkipsRepeatedMeasurement(t *testing.T) {
+	event := func(input, cumulative int) string {
+		line := strings.Replace(usageEvent(cumulative, 0, 1), `"last_token_usage":{"input_tokens":1,`, fmt.Sprintf(`"last_token_usage":{"input_tokens":%d,`, input), 1)
+		return "printf '%s\\n' '" + line + "' >> '$ROLLOUT'\n"
+	}
+	a, err := contextCall(t, false, event(100, 100)+event(100, 100)+event(300, 400), context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkContext(t, a, 300, 400, 2)
+	// 再開前の最後の行（累計900）の繰り返しは数えない。
+	a, err = contextCall(t, true, event(900, 900)+event(100, 1000), context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkContext(t, a, 100, 100, 1)
 }
 
 func TestCallCodexContextResume(t *testing.T) {
@@ -89,7 +109,7 @@ func TestCallCodexContextResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkContext(t, a, 500, 500, 2)
+	checkContext(t, a, 500, 900, 2)
 }
 
 func TestCallCodexContextUnavailable(t *testing.T) {
@@ -127,7 +147,7 @@ func TestCallCodexContextObservedSamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkContext(t, a, 300, 200, 3)
+	checkContext(t, a, 300, 500, 3)
 	a, err = contextCall(t, true, appendContext("0"), context.Background(), 0)
 	if err != nil {
 		t.Fatal(err)

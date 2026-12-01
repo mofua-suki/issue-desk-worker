@@ -191,5 +191,6 @@ func cleanupGit(ctx context.Context, c Config, dir string, timeout time.Duration
 // carries no credential helper and cannot use any transport.
 func (c Config) Local(ctx context.Context, dir string, timeout time.Duration, args ...string) (process.Result, error) {
 	prefix := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "credential.helper=", "-c", "protocol.allow=never"}
-	return process.Run(ctx, c.Git, append(prefix, localExcludeArgs(dir, args...)...), process.Options{Dir: dir, Timeout: timeout, Env: map[string]string{"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0"}})
+	out, err := process.Run(ctx, c.Git, append(prefix, localExcludeArgs(dir, args...)...), process.Options{Dir: dir, Timeout: timeout, Env: map[string]string{"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0"}})
+	return c.redactResult(out), err
 }

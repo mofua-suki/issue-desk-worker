@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"issue-desk-worker/internal/journal"
 	"issue-desk-worker/internal/providers"
+	"slices"
 	"strings"
 	"time"
 )
@@ -25,6 +26,11 @@ func (e *Executor) recordUsage(r *journal.Record, d Descriptor, settings provide
 	addGenerationTrigger(row, d, r, step)
 	for _, size := range sizes {
 		size.add(row)
+	}
+	if step == "独立レビュー" {
+		if pairs, ok := reviewFindingSeverities(answer.JSON); ok {
+			row["reviewFindingSeverities"] = pairs
+		}
 	}
 	row["billing"] = "subscription"
 	if answer.APIKeyMode {
@@ -134,6 +140,28 @@ func (s usageSize) add(row map[string]any) {
 	if s.review && s.diffFiles >= 0 && s.diffLines >= 0 {
 		row["reviewDiffFiles"], row["reviewDiffLines"] = s.diffFiles, s.diffLines
 	}
+}
+
+// reviewFindingSeverities はレビューAIの回答（正規化前）から指摘ごとの種類と重大度の組を作る。
+// 受付の手戻り統計が指摘の内訳を集計する。種類・重大度の数が合わない、または受付の検査
+// （server/internal/usage）が受け付けない値を含む回答は欄を書かず、統計で「不明」に数えさせる。
+func reviewFindingSeverities(raw json.RawMessage) ([]map[string]string, bool) {
+	var review struct {
+		Kinds      *[]string `json:"findingKinds"`
+		Severities *[]string `json:"findingSeverities"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &review) != nil || review.Kinds == nil || review.Severities == nil || len(*review.Kinds) != len(*review.Severities) {
+		return nil, false
+	}
+	pairs := make([]map[string]string, 0, len(*review.Kinds))
+	for i, kind := range *review.Kinds {
+		severity := (*review.Severities)[i]
+		if !slices.Contains(reworkFindingKinds, kind) || severity != "must" && severity != "minor" {
+			return nil, false
+		}
+		pairs = append(pairs, map[string]string{"kind": kind, "severity": severity})
+	}
+	return pairs, true
 }
 
 type reviewDiffSizeKey struct{}

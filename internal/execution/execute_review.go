@@ -95,7 +95,10 @@ func (x *executionRun) reviewStage() stageOutcome {
 			if err != nil {
 				return fail(err)
 			}
-			if !x.workspace.Clean(x.ctx) || current.Head != snapshot.Head || current.Base != snapshot.Base || current.Diff != snapshot.Diff {
+			// 基点（origin の既定ブランチの先端）は比べない。同じPC・同じリポジトリの別の仕事がミラーへ取り込むと
+			// 先端だけが動き、差分（merge-base から）は同じでも承認済みのレビューを捨てて lease 切れまで
+			// 約16分止まっていた。基点の移動は公開段が固定テストへ戻して拾う。
+			if !x.workspace.Clean(x.ctx) || current.Head != snapshot.Head || current.Diff != snapshot.Diff {
 				return fail(errors.New("レビュー後に対象が変わりました"))
 			}
 			r.Review = normalized

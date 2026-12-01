@@ -48,9 +48,9 @@ func (e *Executor) beginTimingSteps(r *journal.Record, names []string) ([]int, e
 	return indices, e.saveTiming(r)
 }
 
-func (e *Executor) timedSandbox(ctx context.Context, r *journal.Record, steps []int, index int, command []string, timeout int) (process.Result, error) {
+func (e *Executor) timedSandbox(ctx context.Context, r *journal.Record, steps []int, index int, command []string, timeout int, browser bool) (process.Result, error) {
 	if len(steps) == 0 {
-		return e.sandbox(ctx, r, command, timeout)
+		return e.sandboxRun(ctx, r, command, timeout, browser)
 	}
 	step := &r.Timing.TestSteps[steps[index]]
 	step.Status = "missing"
@@ -58,7 +58,7 @@ func (e *Executor) timedSandbox(ctx context.Context, r *journal.Record, steps []
 		return process.Result{}, err
 	}
 	started := time.Now()
-	out, err := e.sandbox(ctx, r, command, timeout)
+	out, err := e.sandboxRun(ctx, r, command, timeout, browser)
 	if out.Started {
 		elapsed := time.Since(started).Milliseconds()
 		step.ElapsedMillis = &elapsed

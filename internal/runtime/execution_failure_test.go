@@ -16,6 +16,7 @@ import (
 	"issue-desk-worker/internal/execution"
 	"issue-desk-worker/internal/gitea"
 	"issue-desk-worker/internal/intake"
+	"issue-desk-worker/internal/journal"
 )
 
 func TestExecutionErrorDetailGiteaStatus(t *testing.T) {
@@ -48,6 +49,82 @@ func TestExecutionErrorDetailGiteaStatus(t *testing.T) {
 				t.Fatalf("status presence: %#v", detail)
 			}
 		})
+	}
+}
+
+func TestPrestartHoldReportsAndLogsSafeReason(t *testing.T) {
+	const repo = "private-owner/private-repository"
+	const label = "リポジトリ設定を確認できません"
+	const reason = label + ": このPCの担当にないリポジトリです"
+	now := time.Now()
+	dir := t.TempDir()
+	store, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := assignment(now)
+	a.Job.Repo = repo
+	a.Job.Raw = json.RawMessage(`{"id":2,"repo":"private-owner/private-repository","issue":1}`)
+	renewal, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reported intake.State
+	api := leaseClient(t, func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/lease") {
+			return leaseResponse(200, string(renewal))
+		}
+		if strings.HasSuffix(req.URL.Path, "/state") {
+			if err := json.NewDecoder(req.Body).Decode(&reported); err != nil {
+				t.Error(err)
+			}
+			return leaseResponse(204, "")
+		}
+		t.Errorf("unexpected request: %s", req.URL.Path)
+		return leaseResponse(400, "")
+	})
+	executor := &execution.Executor{Store: store, API: api}
+	executor.Config.RuntimeDir = dir
+	runner := Runner{API: api, Executor: executor, RenewInterval: time.Hour, Now: func() time.Time { return now }}
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
+	if err := runner.execute(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if reported.Status != "held" {
+		t.Fatalf("reported status = %q", reported.Status)
+	}
+	var view struct {
+		Error struct {
+			Reason string `json:"reason"`
+		} `json:"lastExecutionError"`
+	}
+	var result struct {
+		Summary string `json:"summary"`
+	}
+	if err := json.Unmarshal(reported.View, &view); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(reported.Result, &result); err != nil {
+		t.Fatal(err)
+	}
+	if view.Error.Reason != reason || result.Summary != reason {
+		t.Fatalf("reported reason=%q summary=%q", view.Error.Reason, result.Summary)
+	}
+	var found bool
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "event=execution_error") {
+			found = true
+			if !strings.Contains(line, `execution_reason="`+reason+`"`) {
+				t.Fatalf("log = %s", line)
+			}
+		}
+	}
+	if !found || strings.Contains(logs.String(), repo) || strings.Contains(string(reported.View), repo) || strings.Contains(string(reported.Result), repo) {
+		t.Fatalf("unsafe or missing execution log: %s", logs.String())
 	}
 }
 
@@ -229,4 +306,30 @@ func TestExecutionDiagnosticReportAndLogPrivacy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecutionErrorLogsSafeReason(t *testing.T) {
+	const label = "リポジトリ設定を確認できません"
+	now := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	api := leaseClient(t, func(req *http.Request) (*http.Response, error) { return leaseResponse(204, "") })
+	cause := &execution.PrestartError{Err: errors.New("secret-token"), Reason: label}
+	runner := Runner{API: api, Executor: fakeExecutor{fn: func(context.Context, func(context.Context) error) (intake.State, error) {
+		return intake.State{}, &execution.ExecutionError{Err: cause}
+	}}, RenewInterval: time.Hour, Now: func() time.Time { return now }}
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
+	if err := runner.execute(context.Background(), assignment(now)); !errors.Is(err, cause) {
+		t.Fatalf("error=%v", err)
+	}
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "event=execution_error") {
+			if !strings.Contains(line, `execution_reason="`+label+`"`) || strings.Contains(line, "secret-token") {
+				t.Fatalf("log=%s", line)
+			}
+			return
+		}
+	}
+	t.Fatalf("execution_error absent: %s", logs.String())
 }

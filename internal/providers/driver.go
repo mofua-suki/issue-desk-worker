@@ -90,10 +90,7 @@ func preflightAuth(ctx context.Context, codex, claude string) error {
 		return checkFailure("CodexのChatGPT認証を確認できません", err, result.Code, "ChatGPTでのログインと表示されません")
 	}
 	if claude != "" {
-		result, err = process.Run(ctx, claude, []string{"auth", "status", "--json"}, process.Options{Timeout: 20 * time.Second})
-		if err != nil || result.Code != 0 || !claudeSubscription(result.Out) {
-			return checkFailure("Claudeの契約アカウントの認証を確認できません", err, result.Code, "契約アカウントでのログインと表示されません")
-		}
+		return preflightClaudeAuth(ctx, claude)
 	}
 	return nil
 }
@@ -103,6 +100,9 @@ func Call(ctx context.Context, r Request) (answer Answer, callErr error) {
 	}
 	if err := checkCall(r); err != nil {
 		return answer, err
+	}
+	if r.Review && r.Settings.Provider == "antigravity" {
+		return callAntigravityReview(ctx, r)
 	}
 	dir := filepath.Join(r.Policy.Root, "control", "results")
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -189,6 +189,12 @@ func checkCall(r Request) error {
 		if r.Review || !r.Policy.ReadOnly || !sessionPattern.MatchString(r.Session) {
 			return errors.New("報告補完には同じ実装会話と読取専用制約が必要です")
 		}
+	}
+	if r.Review && r.Settings.Provider == "antigravity" {
+		if !r.Policy.ReadOnly || r.Session != "" || r.OnSession != nil || r.APIKey != "" {
+			return errors.New("Antigravityの独立レビューには読み取り専用の新規会話とファイル認証が必要です")
+		}
+		return nil
 	}
 	if r.Policy.ReadOnly {
 		if err := CheckReadOnlyProvider(r.Settings.Provider); err != nil {
@@ -446,16 +452,21 @@ func parseCostUSD(raw json.RawMessage) *float64 {
 	return &n
 }
 func checkAntigravity(r Request) error {
+	_, err := antigravityConfig(r)
+	return err
+}
+
+func antigravityConfig(r Request) ([]any, error) {
 	data, err := os.ReadFile(r.AntigravitySettings)
 	if err != nil {
-		return cause.New("Antigravityの保護設定を読めません", err)
+		return nil, cause.New("Antigravityの保護設定を読めません", err)
 	}
 	var cfg map[string]any
 	if json.Unmarshal(data, &cfg) != nil {
-		return errors.New("Antigravityの保護設定が不正です")
+		return nil, errors.New("Antigravityの保護設定が不正です")
 	}
 	if cfg["allowNonWorkspaceAccess"] != false || cfg["enableTerminalSandbox"] != true || cfg["useG1Credits"] != false {
-		return errors.New("Antigravityの作業領域・シェル・課金の保護設定を確認できません")
+		return nil, errors.New("Antigravityの作業領域・シェル・課金の保護設定を確認できません")
 	}
 	var validate func(any) bool
 	validate = func(v any) bool {
@@ -482,7 +493,7 @@ func checkAntigravity(r Request) error {
 		return true
 	}
 	if !validate(cfg) {
-		return errors.New("Antigravityに矛盾する入れ子の保護設定があります")
+		return nil, errors.New("Antigravityに矛盾する入れ子の保護設定があります")
 	}
 	trusted, _ := cfg["trustedWorkspaces"].([]any)
 	workspace := filepath.Join(r.Policy.Root, "workspaces")
@@ -493,7 +504,7 @@ func checkAntigravity(r Request) error {
 		}
 	}
 	if !found {
-		return errors.New("Antigravityの信頼済み作業領域がありません")
+		return nil, errors.New("Antigravityの信頼済み作業領域がありません")
 	}
 	permissions, _ := cfg["permissions"].(map[string]any)
 	rules, _ := permissions["deny"].([]any)
@@ -504,16 +515,16 @@ func checkAntigravity(r Request) error {
 		}
 	}
 	if !have["RunCommand"] || !have["Bash"] {
-		return errors.New("Antigravityのシェル拒否設定がありません")
+		return nil, errors.New("Antigravityのシェル拒否設定がありません")
 	}
 	for _, dir := range protected(r.Policy) {
 		for _, tool := range []string{"Read", "Edit", "Write"} {
 			if !have[tool+"("+filepath.ToSlash(dir)+"/**)"] && !have[tool+"(/"+filepath.ToSlash(dir)+"/**)"] {
-				return errors.New("Antigravityの資格情報保護が不足しています")
+				return nil, errors.New("Antigravityの資格情報保護が不足しています")
 			}
 		}
 	}
-	return nil
+	return rules, nil
 }
 
 var secretLike = regexp.MustCompile(`[A-Za-z0-9_\-]{32,}`)

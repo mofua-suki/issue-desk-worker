@@ -20,9 +20,18 @@ import (
 var npmPackagePattern = regexp.MustCompile(`^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
 var npmVersionPattern = regexp.MustCompile(`^[A-Za-z0-9^~*>=<|.+_-]+$`)
 
+// outputLimitNote は固定テストの出力が上限を超えて中断したときに結果の先頭へ置く文。
+const outputLimitNote = "固定テストの出力が上限（8MiB）を超えたため中断しました。大量に出力しているテストやログを減らしてください。"
+
 const chromiumProbeWarning = "Chromiumを起動できない実行環境のためブラウザ試験を省略します"
 
 func (e *Executor) sandbox(ctx context.Context, r *journal.Record, command []string, timeout int) (process.Result, error) {
+	return e.sandboxRun(ctx, r, command, timeout, false)
+}
+
+// sandboxRun は、browser が真のとき（固定テスト本体）だけ受付のブラウザ試験の道具を渡す。
+// 整形・依存の取得・編集要求の適用では Chromium の起動検査をしない。
+func (e *Executor) sandboxRun(ctx context.Context, r *journal.Record, command []string, timeout int, browser bool) (process.Result, error) {
 	if len(command) == 0 {
 		return process.Result{}, errors.New("実行するコマンドがありません")
 	}
@@ -37,9 +46,9 @@ func (e *Executor) sandbox(ctx context.Context, r *journal.Record, command []str
 		}
 		return process.Result{}, err
 	}
-	out, runErr := e.runSandboxTemp(ctx, r, command, timeout, temp)
+	out, runErr := e.runSandboxTemp(ctx, r, command, timeout, temp, browser)
 	logSandboxTempRemoval(removeSandboxTemp(temp))
-	if onTmpfs && ctx.Err() == nil && sandboxOutOfSpace(out, runErr) {
+	if kind := sandboxOutOfSpace(out, runErr); onTmpfs && ctx.Err() == nil && kind != "" {
 		temp, _, err = makeSandboxTemp(e.Config.RuntimeDir, r.Tree, e.Config.WorkerTokenFile, false)
 		if err != nil {
 			if saveErr := e.recordEnvironmentHold(err); saveErr != nil {
@@ -48,7 +57,8 @@ func (e *Executor) sandbox(ctx context.Context, r *journal.Record, command []str
 			return process.Result{}, err
 		}
 		firstElapsed := out.Elapsed
-		out, runErr = e.runSandboxTemp(ctx, r, command, timeout, temp)
+		fmt.Fprintf(os.Stderr, "仕事%dのコマンド %s はtmpfsの容量不足（%s）のためディスク上の一時領域で流し直します（1回目の所要時間 %s）\n", r.ID, filepath.Base(command[0]), kind, firstElapsed.Round(time.Second))
+		out, runErr = e.runSandboxTemp(ctx, r, command, timeout, temp, browser)
 		out.Elapsed += firstElapsed
 		logSandboxTempRemoval(removeSandboxTemp(temp))
 	}
@@ -59,13 +69,20 @@ func (e *Executor) sandbox(ctx context.Context, r *journal.Record, command []str
 	return out, runErr
 }
 
-func (e *Executor) runSandboxTemp(ctx context.Context, r *journal.Record, command []string, timeout int, temp string) (process.Result, error) {
-	caddy, chromium := "/opt/agent-tools/bin/caddy", "/usr/lib/chromium/chromium-headless-shell"
-	if e.browserTools != nil {
-		caddy, chromium = e.browserTools()
+func (e *Executor) runSandboxTemp(ctx context.Context, r *journal.Record, command []string, timeout int, temp string, browser bool) (process.Result, error) {
+	caddy, chromium := "", ""
+	if browser {
+		caddy, chromium = "/opt/agent-tools/bin/caddy", "/usr/lib/chromium/chromium-headless-shell"
+		if e.browserTools != nil {
+			caddy, chromium = e.browserTools()
+		}
 	}
 	return e.runSandboxTempWithBrowserTools(ctx, r, command, timeout, temp, caddy, chromium)
 }
+
+// chromiumProbeSeconds は Chromium の起動検査の期限。about:blank を開くだけなので、固定テストの期限を
+// 使うと、固まったときに固定テストと同じ時間（最長30分）を待っていた。
+const chromiumProbeSeconds = 60
 
 func (e *Executor) runSandboxTempWithBrowserTools(ctx context.Context, r *journal.Record, command []string, timeout int, temp, caddy, chromium string) (process.Result, error) {
 	// Go telemetry can spawn a detached writer that recreates an already removed
@@ -90,7 +107,7 @@ func (e *Executor) runSandboxTempWithBrowserTools(ctx context.Context, r *journa
 		probeArgs := []string{"sandbox", "-P", "gitea-worker"}
 		probeArgs = append(probeArgs, policy.Args()...)
 		probeArgs = append(probeArgs, "-C", r.Tree, "--", chromium, "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking", "--disable-dev-shm-usage", "--user-data-dir="+filepath.Join(temp, "chromium-probe"), "--dump-dom", "about:blank")
-		out, err := process.Run(ctx, e.Config.Codex, probeArgs, process.Options{Dir: r.Tree, Timeout: time.Duration(timeout) * time.Second, Env: env, KillGroupOnExit: true})
+		out, err := process.Run(ctx, e.Config.Codex, probeArgs, process.Options{Dir: r.Tree, Timeout: time.Duration(min(timeout, chromiumProbeSeconds)) * time.Second, Env: env, KillGroupOnExit: true})
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -127,7 +144,7 @@ func testSandboxEnv(temp string) map[string]string {
 }
 
 func addIntakeBrowserTools(env map[string]string, r *journal.Record, caddy, chromium string, probe func(string) error) error {
-	if r.Repo != "mofua-suki/issue-desk-intake" {
+	if r.Repo != "mofua-suki/issue-desk-intake" || caddy == "" || chromium == "" {
 		return nil
 	}
 	for _, path := range []string{caddy, chromium} {
@@ -145,6 +162,18 @@ func addIntakeBrowserTools(env map[string]string, r *journal.Record, caddy, chro
 }
 
 func (e *Executor) fixedTest(ctx context.Context, repo Repository, r *journal.Record, prepare ...func() error) (TestResult, error) {
+	if r.Repo == "mofua-suki/issue-desk-intake" {
+		e.intakeTestOnce.Do(func() { e.intakeTestSlot = make(chan struct{}, 1) })
+		select {
+		case e.intakeTestSlot <- struct{}{}:
+		case <-ctx.Done():
+			return TestResult{}, ctx.Err()
+		}
+		defer func() { <-e.intakeTestSlot }()
+		if err := ctx.Err(); err != nil {
+			return TestResult{}, err
+		}
+	}
 	result, err := e.measuredTest(ctx, repo, r, "fixed-test", prepare...)
 	result.AppliedEdits = r.AppliedEdits
 	if err == nil && r.Timing != nil && r.Timing.Generation == r.Generation && r.Timing.Epoch == r.Epoch {
@@ -170,7 +199,7 @@ func (e *Executor) fixedTest(ctx context.Context, repo Repository, r *journal.Re
 type finalApprovalTestKey struct{}
 
 func (e *Executor) runMeasuredTest(ctx context.Context, repo Repository, r *journal.Record, source string, prepare ...func() error) (TestResult, error) {
-	steps, timingErr := e.beginTimingSteps(r, []string{"prettier", "goFmt", "testCommand"})
+	steps, timingErr := e.beginTimingSteps(r, []string{"prettier", "goFmt", "formatCommand", "testCommand"})
 	if timingErr != nil {
 		return TestResult{}, timingErr
 	}
@@ -194,7 +223,7 @@ func (e *Executor) runMeasuredTest(ctx context.Context, repo Repository, r *jour
 			}
 			_ = json.Unmarshal(data, &manifest)
 			if manifest.DevDependencies["prettier"] != "" {
-				out, err := e.timedSandbox(ctx, r, steps, 0, []string{e.Config.PNPM, "exec", "prettier", "--write", "."}, timeout)
+				out, err := e.timedSandbox(ctx, r, steps, 0, []string{e.Config.PNPM, "exec", "prettier", "--write", "."}, timeout, false)
 				if err != nil {
 					return TestResult{}, err
 				}
@@ -205,12 +234,23 @@ func (e *Executor) runMeasuredTest(ctx context.Context, repo Repository, r *jour
 			}
 		}
 		if _, err := os.Stat(filepath.Join(r.Tree, "go.mod")); err == nil {
-			out, err := e.timedSandbox(ctx, r, steps, 1, []string{"go", "fmt", "./..."}, timeout)
+			out, err := e.timedSandbox(ctx, r, steps, 1, []string{"go", "fmt", "./..."}, timeout, false)
 			if err != nil {
 				return TestResult{}, err
 			}
 			if out.Code != 0 {
 				return TestResult{Command: repo.TestCommand, Detail: e.commandFailureDetail("Goの整形が失敗しました", out), evidenceReason: true}, nil
+			}
+		}
+		// 整形の道具が作業ツリーの直下に無いリポジトリ（client/・server/ に分かれているなど）は、
+		// リポジトリの設定の formatCommand で整形する。整形だけの不合格と修復を防ぐため。
+		if len(repo.FormatCommand) > 0 {
+			out, err := e.timedSandbox(ctx, r, steps, 2, repo.FormatCommand, timeout, false)
+			if err != nil {
+				return TestResult{}, err
+			}
+			if out.Code != 0 {
+				return TestResult{Command: repo.TestCommand, Detail: e.commandFailureDetail("設定済みのformatCommandが失敗しました", out), evidenceReason: true}, nil
 			}
 		}
 	}
@@ -266,7 +306,7 @@ func (e *Executor) runMeasuredTest(ctx context.Context, repo Repository, r *jour
 		}
 	}
 	started := time.Now()
-	out, err := e.timedSandbox(ctx, r, steps, 2, repo.TestCommand, timeout)
+	out, err := e.timedSandbox(ctx, r, steps, 3, repo.TestCommand, timeout, true)
 	finished := time.Now()
 	observation, environment := e.testObservationContext(ctx, r, repo.TestCommand, out, err, started, finished, source)
 	stderr := out.Err
@@ -279,7 +319,13 @@ func (e *Executor) runMeasuredTest(ctx context.Context, repo Repository, r *jour
 	if err != nil {
 		detail += "\n" + err.Error()
 	}
+	if errors.Is(err, process.ErrOutputLimit) {
+		// 抜粋は出力の末尾寄りなので、中断の理由を先頭に固定で置く。
+		warning = outputLimitNote + "\n" + warning
+	}
 	result := TestResult{AppliedEdits: r.AppliedEdits, Observation: observation, Passed: err == nil && out.Code == 0, Command: safeTestCommand(e, repo.TestCommand), Detail: warning + failureExcerpt(detail, 4000-len([]rune(warning))), ElapsedMS: time.Since(started).Milliseconds()}
+	result.outputLimit = errors.Is(err, process.ErrOutputLimit)
+	result.staticFailure = err == nil && out.Code != 0 && !out.Interrupted && staticOrBuildFailure(detail, observation)
 	result.Diagnostic = e.testDiagnostic(ctx, r, source, repo.TestCommand, observation, environment, out, err, started, finished, timeout)
 	result.accessDenied = accessDeniedError(err)
 	if preserveHead || len(prepare) > 0 {
@@ -315,6 +361,21 @@ func (e *Executor) resolveTestCommand(command []string) []string {
 			resolved[i] = e.Config.Node
 		case "{python}":
 			resolved[i] = e.Config.Python
+		}
+	}
+	if len(resolved) > 1 && filepath.Base(resolved[0]) == "gradle" {
+		for _, arg := range resolved[1:] {
+			if arg == "cleanTest" || arg == "--rerun-tasks" {
+				return resolved
+			}
+		}
+		for i := 1; i < len(resolved); i++ {
+			if resolved[i] == "test" && resolved[i-1] != "-x" && resolved[i-1] != "--exclude-task" {
+				resolved = append(resolved, "")
+				copy(resolved[i+1:], resolved[i:])
+				resolved[i] = "cleanTest"
+				break
+			}
 		}
 	}
 	return resolved

@@ -9,11 +9,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"issue-desk-worker/internal/gitea"
 	"issue-desk-worker/internal/gitwork"
+	"issue-desk-worker/internal/requeststore"
 )
 
 func delayedMergeFixture(t *testing.T, conflict bool) (*pipelineFixture, *requestProgress, string) {
@@ -631,5 +633,81 @@ func TestManualMergeReviewPagination(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Gitea marks a pushed PR as checking asynchronously. Until then a read shows
+// the pushed head with the previous check's result, and a merge posted while it
+// checks is refused with 405.
+func TestManualMergeWaitsForCheckOfPushedHead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stale  int
+		status string
+		posts  int
+	}{{"checked", 2, "merged", 1}, {"never checked", 1000, "failed", 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, p, _ := delayedMergeFixture(t, false)
+			original := f.head
+			f.Executor.mergeRetryWait = func(context.Context, time.Duration) error { return nil }
+			var mu sync.Mutex
+			reads, refusals := 0, 0
+			f.PullOverride = func(pull *gitea.Pull) {
+				if pull.Head.SHA == original {
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				reads++
+				switch {
+				case reads <= tc.stale:
+					pull.MergeBase = "stale"
+				case reads <= tc.stale+2:
+					pull.Mergeable = false
+				}
+			}
+			f.GiteaOverride = func(w http.ResponseWriter, r *http.Request) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/pulls/1/merge") || reads > tc.stale+2 {
+					return false
+				}
+				refusals++
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_, _ = w.Write([]byte(giteaRefusal(t, "Please try again later")))
+				return true
+			}
+			result, err := f.Executor.mergeRequestedPull(context.Background(), p)
+			if err != nil || result["status"] != tc.status || refusals != 0 || f.MergePosts != tc.posts {
+				t.Fatalf("result=%v err=%v refusals=%d posts=%d", result, err, refusals, f.MergePosts)
+			}
+			if tc.status == "failed" && result["message"] != "push後のPRのhead・マージ可能性を確認できません" {
+				t.Fatalf("result=%v", result)
+			}
+		})
+	}
+}
+
+// A base rewritten while waiting no longer contains the tested base, so the
+// check never reports it; the request runs again instead of failing.
+func TestManualMergeReleasesWhenBaseRewrittenAfterPush(t *testing.T) {
+	f, p, base := delayedMergeFixture(t, false)
+	original := f.head
+	f.PullOverride = func(pull *gitea.Pull) {
+		if pull.Head.SHA != original {
+			pull.MergeBase = "stale"
+		}
+	}
+	f.Executor.mergeRetryWait = func(context.Context, time.Duration) error {
+		f.git(f.root, "--git-dir", f.bare, "update-ref", "refs/heads/main", base+"^")
+		return nil
+	}
+	result, err := f.Executor.mergeRequestedPull(context.Background(), p)
+	released := false
+	for _, path := range f.RequestPosts {
+		released = released || strings.HasSuffix(path, "/release")
+	}
+	if !errors.Is(err, requeststore.ErrReleased) || result != nil || f.MergePosts != 0 || !released {
+		t.Fatalf("result=%v err=%v posts=%d requests=%v", result, err, f.MergePosts, f.RequestPosts)
 	}
 }

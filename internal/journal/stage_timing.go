@@ -25,6 +25,9 @@ type StageTiming struct {
 type FixedTestTiming struct {
 	ElapsedMS *int64 `json:"elapsedMs,omitempty"`
 	Passed    bool   `json:"passed"`
+	// Rerun marks the same-tree rerun after a failure; FirstFailure is that failure's summary.
+	Rerun        bool   `json:"rerun,omitempty"`
+	FirstFailure string `json:"firstFailure,omitempty"`
 }
 
 const MaxFixedTestTimings = 100

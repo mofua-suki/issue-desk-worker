@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"issue-desk-worker/internal/intake"
@@ -136,5 +138,105 @@ func TestReviewTierCallReachesSavedUsage(t *testing.T) {
 		if sent.Model != want || row["model"] != sent.Model || row["provider"] != sent.Provider || row["tier"] != d.Tier || row["step"] != "独立レビュー" {
 			t.Fatalf("sent %+v saved %v", sent, row)
 		}
+	}
+}
+
+func TestReviewProviderSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, selected, base, codex, claude, disabled, want string
+		fail                                                bool
+	}{
+		{"explicit same", "codex", "codex", "codex", "claude", "", "codex", false},
+		{"explicit other", "claude", "codex", "codex", "claude", "", "claude", false},
+		{"one configured", "codex", "codex", "codex", "", "", "codex", false},
+		{"omitted", "", "codex", "codex", "claude", "", "claude", false},
+		{"opposite", "opposite", "claude", "codex", "claude", "", "codex", false},
+		{"disabled", "claude", "codex", "codex", "claude", "claude", "", true},
+		{"missing", "claude", "codex", "codex", "", "", "", true},
+		{"invalid", "other", "codex", "codex", "claude", "", "", true},
+		{"antigravity missing", "antigravity", "codex", "codex", "claude", "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fmt.Sprintf(`{"git":"git","codex":%q,"claude":%q,"giteaUrl":"https://example.invalid","runtimeDir":"/tmp/runtime","workerTokenFile":"token","model":"model","review":{"provider":%q}}`, tc.codex, tc.claude, tc.selected)
+			c, err := DecodeConfig(intake.ConfigSnapshot{Config: json.RawMessage(raw)}, "host")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "missing" {
+				c.Claude = ""
+			}
+			if tc.disabled != "" {
+				c.Settings = map[string]Setting{"providerDisable." + tc.disabled: {Value: json.RawMessage(`{"until":"2099-01-01T00:00:00Z"}`)}}
+			}
+			p, _, _, err := c.SettingsFor(tc.base, "", true)
+			if (err != nil) != tc.fail || p != tc.want {
+				t.Fatalf("provider=%q err=%v", p, err)
+			}
+		})
+	}
+	var c Configuration
+	c.Model, c.ClaudeModel = "model", "opus"
+	c.Review.AntigravityReviewer = "claude"
+	p, _, _, err := c.SettingsFor("antigravity", "", true)
+	if err != nil || p != "claude" {
+		t.Fatalf("compatibility: %q %v", p, err)
+	}
+}
+
+func TestReviewProviderCall(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"state", "workspaces"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := Executor{Store: &journal.Store{Root: root}, settingsSnapshot: &settingsSnapshot{}}
+	e.Config.RuntimeDir = root
+	e.Config.Git, e.Config.GiteaURL, e.Config.WorkerTokenFile = "git", "https://example.invalid", filepath.Join(root, "token")
+	e.Config.Codex, e.Config.Claude, e.Config.Model = "codex", "claude", "model"
+	e.Config.Antigravity = &struct {
+		Command      string `json:"command"`
+		SettingsFile string `json:"settingsFile"`
+		Model        string `json:"model"`
+	}{Model: "model"}
+	for _, tc := range []struct {
+		selected string
+		fail     bool
+	}{{"codex", false}, {"claude", false}, {"invalid", true}, {"antigravity", false}} {
+		t.Run(tc.selected, func(t *testing.T) {
+			e.Config.Review.Provider = tc.selected
+			d := Descriptor{Descriptor: jobspec.Descriptor{ID: 1, Repo: "owner/project", Issue: 7}}
+			r := &journal.Record{ID: 1, Repo: d.Repo, Issue: d.Issue, Provider: tc.selected, Session: "implementation-session", Tree: root, Runs: 1}
+			if tc.fail {
+				r.Provider = "codex"
+			}
+			called := false
+			e.Call = func(_ context.Context, req providers.Request) (providers.Answer, error) {
+				called = true
+				if req.Settings.Provider != tc.selected || !req.Review || !req.Policy.ReadOnly || req.Session != "" || req.OnSession != nil {
+					t.Fatalf("unexpected request: %+v", req)
+				}
+				return providers.Answer{}, nil
+			}
+			_, err := e.callAIOnce(context.Background(), d, r, "review", true, nil)
+			if (err != nil) != tc.fail || called == tc.fail || r.Session != "implementation-session" {
+				t.Fatalf("called=%v err=%v", called, err)
+			}
+		})
+	}
+	e.Config.Review.Provider = "codex"
+	snapshot := intake.ConfigSnapshot{ConfigurationVersion: e.Config.Version, SettingsVersion: "s", Config: encode(e.Config.Fleet), Settings: json.RawMessage(`{"providerDisable.codex":{"until":"2099-01-01T00:00:00Z"}}`)}
+	if err := e.InitializeSettings(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	e.Call = func(context.Context, providers.Request) (providers.Answer, error) {
+		called = true
+		return providers.Answer{}, nil
+	}
+	d := Descriptor{Descriptor: jobspec.Descriptor{ID: 1, Repo: "owner/project", Issue: 7}}
+	r := &journal.Record{ID: 1, Repo: d.Repo, Issue: d.Issue, Provider: "claude", Tree: root, Runs: 1}
+	if _, err := e.callAIOnce(context.Background(), d, r, "review", true, nil); err == nil || called {
+		t.Fatalf("disabled reviewer: called=%v err=%v", called, err)
 	}
 }

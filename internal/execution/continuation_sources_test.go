@@ -133,7 +133,6 @@ func TestChangedJobContinuationHoldsUnprovableSources(t *testing.T) {
 		{"unrelated issue", "source_missing"},
 		{"unrelated repo", "source_missing"},
 		{"missing prior branch", "source_missing"},
-		{"prior fetch failure", "workspace_unavailable"},
 		{"prior reference failure", "source_branch_unavailable"},
 		{"divergent candidates", "source_ambiguous"},
 		{"divergent current", "not_included"},
@@ -164,8 +163,6 @@ func TestChangedJobContinuationHoldsUnprovableSources(t *testing.T) {
 				prior.Repo = "owner/other"
 			case "missing prior branch":
 				prior.Head, prior.Branch = "", "codex/missing"
-			case "prior fetch failure":
-				continuationGitFailure(t, f, " fetch --prune origin ")
 			case "prior reference failure":
 				continuationGitFailure(t, f, "refs/remotes/origin/"+old.Branch+"^{commit}")
 			case "divergent candidates":

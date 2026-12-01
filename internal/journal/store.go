@@ -144,6 +144,8 @@ type Record struct {
 	ControllerChanges    []json.RawMessage  `json:"controllerChanges,omitempty"`
 	FinalState           json.RawMessage    `json:"finalState"`
 	FinalReportEpoch     int64              `json:"finalReportEpoch,omitempty"`
+	// ReportRefusedEpoch is the epoch whose unsent report the intake refused as lease lost; it is not resent.
+	ReportRefusedEpoch int64 `json:"reportRefusedEpoch,omitempty"`
 	// GenerationTrigger is why the current implementation generation started (see execution.generation_trigger.go).
 	GenerationTrigger *GenerationTrigger `json:"generationTrigger,omitempty"`
 	// UsageTrigger is the trigger already sent for the usage rows' generation (Generation is the row generation).

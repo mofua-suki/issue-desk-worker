@@ -47,7 +47,7 @@ func (x *executionRun) implementStage() stageOutcome {
 		if hasJSON(result.PrerequisiteMissing) {
 			reason = "prerequisite_missing"
 		}
-		return stop(e.finish(r, "held", reason, incompleteHoldSummary(r, result), nil))
+		return stop(e.finish(r, "held", reason, incompleteHoldSummary(r, result), incompleteHoldView(r, result)))
 	}
 	prepare := e.testTargetPreparer(x.ctx, x.workspace, r, x.issue.Title, x.fence)
 	requests, _, requestErr := editRequestHash(r.Result)

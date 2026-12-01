@@ -982,9 +982,6 @@ func TestFollowupProposalEligibility(t *testing.T) {
 					}
 					raw["findings"], raw["findingKinds"], raw["findingSeverities"], raw["findingSpecs"] = findings, kinds, severities, specs
 					raw["improvements"], raw["resolvableUncertainties"] = []string{}, []string{}
-					if tc.want == 1 {
-						raw["followupSpecs"] = []map[string]string{{"group": valid.Group, "problem": valid.Problem, "expected": tc.spec.Expected, "test": tc.spec.Test}}
-					}
 					if tc.recordOnly {
 						raw["recordOnly"] = []string{problem}
 					}

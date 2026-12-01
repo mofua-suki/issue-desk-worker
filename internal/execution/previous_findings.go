@@ -69,5 +69,5 @@ func previousFindingPrompt(r *journal.Record) string {
 			refs = append(refs, previousFindingReference{item.Index, item.Source})
 		}
 	}
-	return "前回の重大指摘一覧（データ）: " + string(encode(refs)) + "\n各項目のsourceは根拠(データ)のpreviousReview内の0始まりの位置です。その位置のfindingsが本文、findingKindsがkind、findingSeveritiesがseverity、findingSpecsがあればそのproblemが対応する問題です。indexをpreviousFindingsのindexに使用してください。各indexについて解消状況を返し、未解消ならstatusをunresolved、currentを今回のfindingsの0始まりの番号にし、解消済みならstatusをresolved、currentをnullにします。一覧が空なら空配列を返してください。\n"
+	return "前回の重大指摘一覧（データ）: " + string(encode(refs)) + "\n各項目のsourceは根拠(データ)のpreviousReview内の0始まりの位置です。その位置のfindingsが本文、findingKindsがkind、findingSeveritiesがseverity、findingSpecsがあればそのproblemが対応する問題です。indexをpreviousFindingsのindexに使用してください。各indexについて解消状況を返し、未解消ならstatusをunresolved、currentを今回のfindingsの0始まりの番号にし、解消済みならstatusをresolved、currentをnullにします。受入条件に関するacceptance・otherの指摘ではgroupに本文の受入条件の原文、expectedにその期待結果の原文、testに確認手段の原文を記し、条件が特定できないときはgroupを空にしてください。前回の指摘が実際に修正済みで、同じ受入条件に対し異なる入力形式を新たにmustで求める場合だけstatusをresolved_different_inputとし、currentを今回のfindingsの番号にします。同じ確認手段だけでは同じ条件や修正済みとは判定せず、根拠が曖昧ならこのstatusにしません。一覧が空なら空配列を返してください。\n"
 }

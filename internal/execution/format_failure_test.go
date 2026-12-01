@@ -84,3 +84,44 @@ func TestSetupCommandFailureDetail(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+// 整形の道具が作業ツリーの直下に無いリポジトリは、リポジトリの設定の formatCommand を固定テストの
+// 直前に同じサンドボックスで流す。失敗したら固定テストを流さず、整形の失敗として返す。
+func TestRepositoryFormatCommandRunsBeforeFixedTest(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "workspaces"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		tree := filepath.Join(dir, "tree")
+		if err := os.MkdirAll(tree, 0700); err != nil {
+			t.Fatal(err)
+		}
+		calls := filepath.Join(dir, "calls")
+		status := "0"
+		if fail {
+			status = "2"
+		}
+		script := "#!/bin/sh\ncase \" $* \" in\n  *' repo-format '*) echo format >> '" + calls + "'; exit " + status + ";;\n  *' repo-test '*) echo test >> '" + calls + "';;\nesac\nexit 0\n"
+		sandbox := filepath.Join(dir, "sandbox")
+		if err := os.WriteFile(sandbox, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		e := &Executor{Config: Configuration{Fleet: Fleet{RuntimeDir: dir, Codex: sandbox}}}
+		result, err := e.fixedTest(context.Background(), Repository{FormatCommand: []string{"repo-format"}, TestCommand: []string{"repo-test"}, TestTimeoutSeconds: 10}, &journal.Record{Tree: tree, Result: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := os.ReadFile(calls)
+		want := "format\ntest\n"
+		if fail {
+			want = "format\n"
+			if result.Passed || !strings.HasPrefix(result.Detail, "設定済みのformatCommandが失敗しました") {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+		}
+		if string(got) != want {
+			t.Fatalf("fail=%v calls=%q", fail, got)
+		}
+	}
+}

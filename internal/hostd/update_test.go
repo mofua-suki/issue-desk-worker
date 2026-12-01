@@ -24,6 +24,7 @@ type updateFixture struct {
 	Starts, Restores      int
 	FailStart, FailReport bool
 	WrongRegistry         bool
+	FailImageInspect      bool
 	BusyAfterStart        bool
 	Command               *HostCommand
 	OnSnapshot            func(*imageSnapshot)
@@ -164,6 +165,9 @@ func newUpdateFixture(t *testing.T) *updateFixture {
 			if len(args) > 0 && args[0] == "compose" {
 				return process.Result{Out: fmt.Sprintf(`{"services":{"issue-desk-client":{"image":%q}}}`, image)}, nil
 			}
+			if f.FailImageInspect && len(args) > 1 && args[0] == "image" && args[1] == "inspect" {
+				return process.Result{Code: 1, Err: "Cannot connect to the Docker daemon"}, nil
+			}
 			return process.Result{Out: fmt.Sprintf(`[%q]`, f.Target.Registry+"/issue-desk-client"+f.Target.Flavor+"@"+f.Target.Digest)}, nil
 		}
 		return process.Result{}, errors.New("unexpected command")
@@ -249,6 +253,28 @@ func TestFailedUpdateRestoresPreviousAndReportsFailure(t *testing.T) {
 		t.Fatalf("failure recovery: starts=%d restores=%d reported=%v drain=%v", f.Starts, f.Restores, f.Reported, f.Drain)
 	}
 }
+
+// digest を確かめる Docker のコマンドが失敗したときは、版の不一致（digest_mismatch）ではなく
+// Docker の環境の失敗として戻し、報告する。環境の失敗を版の不具合と取り違えないため。
+func TestDigestCheckDockerFailureIsNotDigestMismatch(t *testing.T) {
+	f := newUpdateFixture(t)
+	r := f.Runtime
+	f.FailImageInspect = true
+	if err := r.updateCycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.Now = f.Now.Add(time.Minute)
+	if err := r.updateCycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.failure == nil || r.failure.Detail == "digest_mismatch" || r.failure.Reason != "docker_exit" {
+		t.Fatalf("failure = %+v, want a docker failure", r.failure)
+	}
+	if f.Restores != 1 || len(f.Reported) != 1 || f.Reported[0] != "failed" {
+		t.Fatalf("restores=%d reported=%v", f.Restores, f.Reported)
+	}
+}
+
 func TestRegistryMismatchIsReportedAsDigestMismatchNotReadyTimeout(t *testing.T) {
 	f := newUpdateFixture(t)
 	r := f.Runtime

@@ -1,12 +1,15 @@
 package execution
 
 import (
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 const excerptOmission = "\n... (省略) ...\n"
+
+var dartDiagnostic = regexp.MustCompile(`\S+:[0-9]+:[0-9]+: Error:`)
 
 // failureExcerpt redacts before selecting diagnostics. Limits count Unicode characters.
 func failureExcerpt(output string, limit int) string {
@@ -22,14 +25,20 @@ func failureExcerpt(output string, limit int) string {
 	selected := make([]bool, len(lines))
 	var diagnostics []int
 	var failures []int
+	firstDart := -1
 	for i, line := range lines {
+		if firstDart < 0 && dartDiagnostic.MatchString(line) {
+			firstDart = i
+		}
 		lower := strings.ToLower(line)
-		trimmed := strings.TrimSpace(line)
 		if strings.Contains(lower, "eperm") || strings.Contains(lower, "eacces") || strings.Contains(lower, "permission denied") || strings.Contains(line, "作業ツリー外のアクセス権限") {
 			diagnostics = append(diagnostics, i)
-		} else if strings.HasPrefix(trimmed, "--- FAIL") || strings.HasPrefix(trimmed, "FAIL") || strings.Contains(line, "panic:") || nodeFailureLine(trimmed) {
+		} else if failureMarkerLine(line) {
 			failures = append(failures, i)
 		}
+	}
+	if firstDart >= 0 {
+		diagnostics = append([]int{firstDart}, diagnostics...)
 	}
 	markers := append(diagnostics, failures...)
 	omission := []rune(excerptOmission)
@@ -53,9 +62,13 @@ func failureExcerpt(output string, limit int) string {
 			}
 		}
 	}
-	add := func(i int, capLine bool) {
-		if i < 0 || i >= len(lines) || selected[i] {
-			return
+	// add は行を選び、入れられなかったら false を返す（既に選んだ行は true）。
+	add := func(i int, capLine bool) bool {
+		if i < 0 || i >= len(lines) {
+			return false
+		}
+		if selected[i] {
+			return true
 		}
 		position := sort.SearchInts(positions, i)
 		prev, next := -1, len(lines)
@@ -82,14 +95,14 @@ func failureExcerpt(output string, limit int) string {
 		line := []rune(lines[i])
 		available := budget - overhead
 		if available <= 0 {
-			return
+			return false
 		}
 		if capLine && available > limit/3 && limit/3 > 0 {
 			available = limit / 3
 		}
 		if len(line) > available {
 			if !capLine || timeoutTests[i] {
-				return
+				return false
 			}
 			line = line[:available]
 		}
@@ -99,6 +112,7 @@ func failureExcerpt(output string, limit int) string {
 		copy(positions[position+1:], positions[position:])
 		positions[position] = i
 		budget -= len(line) + overhead
+		return true
 	}
 	// Reserve space for the first diagnostic before selecting timeout information.
 	if len(diagnostics) > 0 {
@@ -125,14 +139,29 @@ func failureExcerpt(output string, limit int) string {
 	for _, i := range markers {
 		add(i, true)
 	}
+	// 前後の文脈は、入らない行で止める。飛ばして先の短い行を拾うと、省略記号に挟まれた孤立した行
+	// （空行・PASS など）で枠を使い、失敗の前後の文脈が減るため。
+	before := make([]bool, len(markers))
+	after := make([]bool, len(markers))
 	for distance := 1; distance <= 12; distance++ {
-		for _, i := range markers {
-			add(i-distance, false)
-			add(i+distance, false)
+		for k, i := range markers {
+			if !before[k] && !add(i-distance, false) {
+				before[k] = true
+			}
+			if !after[k] && !add(i+distance, false) {
+				after[k] = true
+			}
 		}
 	}
+	// 末尾も、1行入れた後は入らない行で止める。改行で終わらない長い最後の行は飛ばし、その上の要約の
+	// 行から入れる。
+	started := false
 	for i := len(lines) - 1; i >= 0; i-- {
-		add(i, false)
+		if add(i, false) {
+			started = true
+		} else if started {
+			break
+		}
 	}
 	var b strings.Builder
 	previous := -1
@@ -152,6 +181,12 @@ func failureExcerpt(output string, limit int) string {
 		b.WriteString(excerptOmission)
 	}
 	return b.String()
+}
+
+// failureMarkerLine は、Go・Node のテストの失敗を示す行かを返す。抜粋と再実行の記録の要点で同じ目印を使う。
+func failureMarkerLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "--- FAIL") || strings.HasPrefix(trimmed, "FAIL") || strings.Contains(line, "panic:") || nodeFailureLine(trimmed)
 }
 
 func nodeFailureLine(line string) bool {

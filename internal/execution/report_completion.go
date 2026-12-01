@@ -47,7 +47,7 @@ func (e *Executor) completeImplementationReport(ctx context.Context, d Descripto
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	reportErr := providers.ValidateReport(r.Result, remediation)
+	reportErr := validateCompletedReport(r.Result, remediation)
 	if reportErr == nil {
 		return nil, nil
 	}
@@ -128,7 +128,7 @@ func (e *Executor) completeImplementationReport(ctx context.Context, d Descripto
 		return stop("review_held", err.Error(), nil)
 	}
 	r.Result = merged
-	if err := providers.ValidateReport(r.Result, remediation); err != nil {
+	if err := validateCompletedReport(r.Result, remediation); err != nil {
 		receipt.Error = err.Error()
 		return stop("review_held", err.Error(), nil)
 	}
@@ -139,6 +139,28 @@ func (e *Executor) completeImplementationReport(ctx context.Context, d Descripto
 		return nil, err
 	}
 	return nil, nil
+}
+
+// validateCompletedReport checks a completed report's fields and acceptance
+// transfer together, so a malformed transfer is repaired by the same
+// report-only call instead of holding the job. Other statuses keep their own
+// path (continuation or question) and the transfer check after it.
+func validateCompletedReport(raw json.RawMessage, remediation bool) error {
+	reportErr := providers.ValidateReport(raw, remediation)
+	var report struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(raw, &report) != nil || report.Status != "completed" {
+		return reportErr
+	}
+	if _, _, err := transferReport(raw); err != nil {
+		transferErr := fmt.Errorf("受入条件の移送を報告できません: %w", err)
+		if reportErr == nil {
+			return transferErr
+		}
+		return fmt.Errorf("%w。%w", reportErr, transferErr)
+	}
+	return reportErr
 }
 
 // The report-only response cannot replace the implementation's controller plan.

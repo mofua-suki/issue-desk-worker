@@ -463,8 +463,16 @@ func (u *updateRun) swap() error {
 		return err
 	}
 	updated := r.update(ctx, state.Target.Tag)
-	verified := updated && r.verifyDigest(ctx, state.Target)
-	if updated && !verified && r.failure == nil {
+	verified, checkErr := false, error(nil)
+	if updated {
+		verified, checkErr = r.verifyDigest(ctx, state.Target)
+	}
+	var dockerFailure *cycleFailure
+	if updated && !verified && r.failure == nil && errors.As(checkErr, &dockerFailure) {
+		// digest を確かめる Docker のコマンドが失敗した。版の不一致ではないので、環境の失敗として戻す。
+		u.set("update_failed")
+		r.failure = dockerFailure
+	} else if updated && !verified && r.failure == nil {
 		u.set("digest_mismatch")
 		// 登録されたregistry・digestと、このPCの起動中のimageが違う。待たずに戻すので、ready_timeoutと区別する。
 		r.failure = &cycleFailure{"swap-start", "other", "digest_mismatch"}

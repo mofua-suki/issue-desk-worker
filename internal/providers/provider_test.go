@@ -20,8 +20,19 @@ import (
 	"issue-desk-worker/internal/process"
 )
 
+func TestReviewReadOnlyProvider(t *testing.T) {
+	root := t.TempDir()
+	_, err := Call(context.Background(), Request{Settings: Settings{Provider: "antigravity"}, Review: true, Policy: Policy{Root: root, ReadOnly: true}})
+	if err == nil {
+		t.Fatal("unconfigured Antigravity review must be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(root, "control")); !os.IsNotExist(err) {
+		t.Fatalf("provider call created results: %v", err)
+	}
+}
+
 func TestReviewContractRejectsMissingFieldsAndExtraJSON(t *testing.T) {
-	valid := `{"decision":"approve","summary":"確認","breaking":false,"tooLarge":false,"findings":[],"findingKinds":[],"findingSeverities":[],"findingSpecs":[],"followups":[],"followupSpecs":[],"improvements":[],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":[]}`
+	valid := `{"decision":"approve","summary":"確認","breaking":false,"tooLarge":false,"findings":[],"findingKinds":[],"findingSeverities":[],"findingSpecs":[],"followups":[],"improvements":[],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":[]}`
 	if err := Validate([]byte(valid), true); err != nil {
 		t.Fatal(err)
 	}

@@ -264,3 +264,35 @@ func TestReviewValidateInterruptCompatibility(t *testing.T) {
 		})
 	}
 }
+
+// 実装AIへ示す契約では incomplete.blocked を必須にし、受け取りでは blocked の無い未完了報告も受け付ける。
+// 形を強制しない実行先（Antigravity）や旧形式の回答を、欄が1つ無いだけで捨てないため。
+func TestIncompleteBlockedIsRequiredOnlyInPrompt(t *testing.T) {
+	incomplete := func(blocked string) []byte {
+		report := strings.Replace(emptyAssumptionsReport, `"status":"completed"`, `"status":"failed"`, 1)
+		return []byte(strings.Replace(report, `"incomplete":null`, `"incomplete":{"reason":"未完了","completed":null,"remaining":["実装"]`+blocked+`}`, 1))
+	}
+	for _, blocked := range []string{"", `,"blocked":true`, `,"blocked":null`} {
+		if err := Validate(incomplete(blocked), false); err != nil {
+			t.Fatalf("blocked %q: %v", blocked, err)
+		}
+	}
+	if err := Validate(incomplete(`,"blocked":"yes"`), false); err == nil {
+		t.Fatal("accepted a non-boolean blocked")
+	}
+	var prompt map[string]any
+	_ = json.Unmarshal(Schema(false), &prompt)
+	required := prompt["properties"].(map[string]any)["incomplete"].(map[string]any)["required"].([]any)
+	if !strings.Contains(string(mustJSON(t, required)), `"blocked"`) {
+		t.Fatalf("prompt contract: %v", required)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}

@@ -758,3 +758,59 @@ func TestScopeExtensionsClaudeStagedActualChanges(t *testing.T) {
 		}
 	}
 }
+
+// 完了報告の受入条件の移送欄が不正なときは、即保留せず報告補完で直させる。
+func TestReportCompletionRepairsInvalidAcceptanceTransfer(t *testing.T) {
+	for _, repair := range []bool{false, true} {
+		for _, repaired := range []bool{true, false} {
+			name := map[bool]string{false: "initial", true: "fixed-repair"}[repair] + "/" + map[bool]string{true: "repaired", false: "still-invalid"}[repaired]
+			t.Run(name, func(t *testing.T) {
+				f := newPipeline(t, "approve")
+				completionAPI(t, f)
+				// 構造は契約どおりで、移送の番号だけが後続依頼の件数を超える報告。
+				var invalid map[string]any
+				_ = json.Unmarshal(implementationFixture(), &invalid)
+				invalid["acceptanceTransfers"] = []any{map[string]any{"criterion": "condition", "artifacts": []string{"file"}, "followupNumbers": []int{2}}}
+				invalid["followupIssues"] = []any{map[string]any{"title": "title", "purpose": "purpose", "acceptance": []string{"done"}, "changePaths": []string{}}}
+				invalidTransfer := encode(invalid)
+				base := f.Executor.Call
+				implementations, completions := 0, 0
+				f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+					if req.ReportOnly {
+						completions++
+						if !strings.Contains(req.Prompt, "後続依頼の番号が範囲外または重複しています") {
+							t.Fatalf("transfer error not passed to completion: %s", req.Prompt)
+						}
+						answer := providers.Answer{JSON: implementationFixture(), Session: req.Session}
+						if !repaired {
+							answer.JSON = invalidTransfer
+						}
+						return answer, nil
+					}
+					answer, err := base(ctx, req)
+					if !req.Review {
+						implementations++
+						answer = conversationAnswer(t, req, answer)
+						if repair && implementations == 1 {
+							// 固定テストを落とし、修復後の報告（test_report）で補完させる。
+							_ = os.Remove(filepath.Join(req.Policy.Tree, "feature.txt"))
+						} else {
+							answer.JSON = invalidTransfer
+						}
+					}
+					return answer, err
+				}
+				state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+				if err != nil || implementations != map[bool]int{false: 1, true: 2}[repair] || completions != 1 {
+					t.Fatalf("state=%+v err=%v implementations=%d completions=%d", state, err, implementations, completions)
+				}
+				if repaired && state.Status != "merged" {
+					t.Fatalf("repaired transfer did not proceed: %+v", state)
+				}
+				if !repaired && (state.HoldReason != "review_held" || f.CreatePosts != 0 || !strings.Contains(string(state.Result), "移送")) {
+					t.Fatalf("invalid transfer after completion was not held: %+v create=%d", state, f.CreatePosts)
+				}
+			})
+		}
+	}
+}

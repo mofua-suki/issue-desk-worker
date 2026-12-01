@@ -14,6 +14,7 @@ import (
 
 	"issue-desk-worker/internal/config"
 	"issue-desk-worker/internal/execution"
+	"issue-desk-worker/internal/fleetconfig"
 	"issue-desk-worker/internal/intake"
 )
 
@@ -26,6 +27,10 @@ func main() {
 	}
 }
 func run(args []string) error {
+	return runWithController(args, runController)
+}
+
+func runWithController(args []string, controller func(context.Context, *intake.Client, string, ...[]string) error) error {
 	if len(args) > 0 && args[0] == "apple" {
 		return apple(args[1:])
 	}
@@ -46,6 +51,9 @@ func run(args []string) error {
 	}
 	if len(args) > 0 && args[0] == "isolation-probe" {
 		return isolationProbe(args[1:])
+	}
+	if len(args) == 2 && args[0] == "version" && args[1] == "--capabilities" {
+		return json.NewEncoder(os.Stdout).Encode(map[string]int{"providersFileVersion": 1})
 	}
 	if len(args) == 1 && args[0] == "version" {
 		fmt.Println("issue-desk-worker", revision)
@@ -73,6 +81,10 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	selected, err := fleetconfig.LoadSelectedProviders(*file)
+	if err != nil {
+		return err
+	}
 	token, err := b.ReadToken()
 	if err != nil {
 		return err
@@ -84,7 +96,7 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if mode == "run" {
-		return runController(ctx, api, b.WorkerID)
+		return controller(ctx, api, b.WorkerID, selected)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -96,6 +108,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	configuration.SelectedProviders = selected
 	exe, err := os.Executable()
 	if err != nil {
 		return err

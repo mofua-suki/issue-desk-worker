@@ -2,22 +2,64 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"issue-desk-worker/internal/gitwork"
 	"issue-desk-worker/internal/journal"
 )
 
+// PrestartError associates an admission failure with a fixed, safe operation label.
+type PrestartError struct {
+	Err    error
+	Reason string
+}
+
+func (e *PrestartError) Error() string { return e.Err.Error() }
+func (e *PrestartError) Unwrap() error { return e.Err }
+
+func safePrestartReason(reason string) string {
+	switch reason {
+	case "実行指示を読み込めません", "リポジトリ設定を確認できません", "保存済み仕事を読み込めません", "リポジトリを読み込めません", "Issueを読み込めません", "完了記録を読み込めません", "保存済み公開を確認できません":
+		return reason
+	}
+	return ""
+}
+
+func prestartError(err error, reason string) error {
+	if err == nil {
+		return nil
+	}
+	return &PrestartError{Err: err, Reason: reason}
+}
+
 // ExecutionError retains the original error and the current execution record.
 type ExecutionError struct {
-	Err   error
-	Stage string
+	Err        error
+	Stage      string
+	safeReason string
 }
+
+// workspaceOpenError marks an infrastructure failure without exposing its text.
+type workspaceOpenError struct{ error }
+
+func (e workspaceOpenError) Unwrap() error { return e.error }
 
 func (e *ExecutionError) Error() string          { return e.Err.Error() }
 func (e *ExecutionError) Unwrap() error          { return e.Err }
 func (e *ExecutionError) ExecutionStage() string { return e.Stage }
 
-// SafeExecutionReason only permits complete, locally authored fixed messages.
+// SafeExecutionReason permits fixed messages and diagnostics sanitized by the executor.
 func (e *ExecutionError) SafeExecutionReason() string {
+	if e.safeReason != "" {
+		return e.safeReason
+	}
+	var workspace workspaceOpenError
+	if errors.As(e.Err, &workspace) {
+		return "作業ツリーを開けません"
+	}
+	var prestart *PrestartError
+	if errors.As(e.Err, &prestart) && prestart != nil {
+		return safePrestartReason(prestart.Reason)
+	}
 	if push, ok := e.Err.(*gitwork.PushError); ok {
 		switch push.Error() {
 		case gitwork.PushBranchReason, gitwork.PushAuthReason, gitwork.PushHookReason, gitwork.PushConnectionReason, gitwork.PushOtherReason:

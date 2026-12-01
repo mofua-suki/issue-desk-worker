@@ -39,8 +39,11 @@ func build(review, strict bool) []byte {
 			}
 		}
 		schema["required"] = filtered
-		finding := schema["properties"].(map[string]any)["findingSpecs"].(map[string]any)["items"].(map[string]any)
+		properties := schema["properties"].(map[string]any)
+		finding := properties["findingSpecs"].(map[string]any)["items"].(map[string]any)
 		finding["required"] = []string{"group", "problem", "expected", "test"}
+		// 旧契約で必須だった欄。保存済み・旧形式のレビューを受け付けるが、読まない。
+		properties["followupSpecs"] = map[string]any{"type": "array"}
 		data, _ = json.Marshal(schema)
 	} else if !review {
 		var schema map[string]any
@@ -57,6 +60,15 @@ func build(review, strict bool) []byte {
 				}
 			}
 			schema["required"] = filtered
+			// blocked を書かない回答（形を強制しない実行先・旧形式）も受け付け、未申告として扱う。
+			incomplete := properties["incomplete"].(map[string]any)
+			kept := []any{}
+			for _, key := range incomplete["required"].([]any) {
+				if key != "blocked" {
+					kept = append(kept, key)
+				}
+			}
+			incomplete["required"] = kept
 		}
 		if strict {
 			properties["assumptions"].(map[string]any)["minItems"] = 1

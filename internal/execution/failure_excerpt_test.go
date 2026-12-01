@@ -93,6 +93,21 @@ func TestFailureExcerptRetainsAssertionContext(t *testing.T) {
 	}
 }
 
+func TestFailureExcerptDartDiagnostic(t *testing.T) {
+	first := "lib/main.dart:12:7: Error: The value idk_secret123 has the wrong type."
+	output := "EACCES: permission denied in unrelated step\n" + first + "\n" +
+		strings.Repeat("  unrelated type declaration and source text\n", 500) +
+		"lib/other.dart:99:3: Error: A later error.\n" +
+		strings.Repeat("FAIL another test\n", 500)
+	for _, limit := range []int{2000, 6000} {
+		got := failureExcerpt(output, limit)
+		if !strings.Contains(got, "lib/main.dart:12:7: Error: The value [REDACTED] has the wrong type.") ||
+			strings.Contains(got, "idk_secret123") || len([]rune(got)) > limit {
+			t.Fatalf("limit %d: invalid Dart excerpt: %q", limit, got)
+		}
+	}
+}
+
 func TestFailureExcerptTimeoutManyDiagnostics(t *testing.T) {
 	var output strings.Builder
 	output.WriteString("panic: test timed out after 10m0s\nrunning tests:\n")

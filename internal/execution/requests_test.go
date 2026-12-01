@@ -6,6 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"issue-desk-worker/internal/gitea"
+	"issue-desk-worker/internal/intake"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +24,165 @@ func createRequestedPullForTest(ctx context.Context, e *Executor, r monitorReque
 		return nil, err
 	}
 	return e.createRequestedPullProgress(ctx, progress)
+}
+
+type closeFixture struct {
+	branch, repo, state, issueState string
+	merged                          bool
+	closes, comments                int
+	resultPosts                     []json.RawMessage
+	failDelivery                    bool
+	next                            *monitorRequest
+}
+
+func (f *closeFixture) serve(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == "/api/v1/requests/next":
+		json.NewEncoder(w).Encode(map[string]any{"request": f.next})
+	case r.URL.Path == "/api/v1/user":
+		fmt.Fprint(w, `{"id":1}`)
+	case strings.HasSuffix(r.URL.Path, "/comments") && r.Method == "GET":
+		fmt.Fprint(w, `[]`)
+	case strings.HasSuffix(r.URL.Path, "/comments") && r.Method == "POST":
+		f.comments++
+		fmt.Fprint(w, `{}`)
+	case strings.HasSuffix(r.URL.Path, "/issues/7"):
+		json.NewEncoder(w).Encode(map[string]any{"state": f.issueState})
+	case strings.HasSuffix(r.URL.Path, "/pulls/1") && r.Method == "GET":
+		json.NewEncoder(w).Encode(map[string]any{"state": f.state, "merged": f.merged, "head": map[string]any{"ref": f.branch, "repo": map[string]string{"full_name": f.repo}}})
+	case strings.HasSuffix(r.URL.Path, "/pulls/1") && r.Method == "PATCH":
+		f.closes++
+		f.state = "closed"
+		fmt.Fprint(w, `{"state":"closed"}`)
+	case strings.HasSuffix(r.URL.Path, "/result"):
+		var body struct {
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad result", 400)
+			return
+		}
+		f.resultPosts = append(f.resultPosts, body.Result)
+		if f.failDelivery {
+			w.WriteHeader(503)
+			return
+		}
+		fmt.Fprint(w, `{}`)
+	default:
+		http.Error(w, "unexpected request", 404)
+	}
+}
+
+func closeExecutor(t *testing.T, f *closeFixture) *Executor {
+	t.Helper()
+	s := httptest.NewTLSServer(http.HandlerFunc(f.serve))
+	t.Cleanup(s.Close)
+	gs := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(gs.Close)
+	g, err := gitea.New(gs.URL, "fixture-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := intake.New(configBootstrap(s.URL), "idk_"+strings.Repeat("a", 43), s.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{Gitea: g, API: api}
+	e.Config.RuntimeDir = t.TempDir()
+	return e
+}
+
+func TestDirectPRClose(t *testing.T) {
+	for _, tc := range []struct {
+		name, branch, repo, state, want string
+		merged                          bool
+		closes                          int
+	}{
+		{"open", "chat/request", "owner/project", "open", "closed", false, 1},
+		{"branch", "other/request", "owner/project", "open", "refused", false, 0},
+		{"empty branch", "chat/", "owner/project", "open", "refused", false, 0},
+		{"fork", "chat/request", "other/project", "open", "refused", false, 0},
+		{"invalid state", "chat/request", "owner/project", "unknown", "refused", false, 0},
+		{"merged", "chat/request", "owner/project", "closed", "refused", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &closeFixture{branch: tc.branch, repo: tc.repo, state: tc.state, merged: tc.merged}
+			e := closeExecutor(t, f)
+			r := monitorRequest{ID: "200-aabbccdd", Repo: "owner/project", Payload: encode(map[string]any{"number": 1})}
+			result, err := e.closeRequestedPull(context.Background(), r)
+			if err != nil || result["status"] != tc.want || f.closes != tc.closes || f.comments != 0 || (tc.want == "refused" && result["message"] == "") {
+				t.Fatalf("result=%v err=%v closes=%d comments=%d", result, err, f.closes, f.comments)
+			}
+		})
+	}
+}
+
+func TestIssuePRClose(t *testing.T) {
+	for _, tc := range []struct {
+		name, branch, issueState, want string
+		issue                          any
+		closes, comments               int
+	}{
+		{"missing issue", "codex/issue-7-task", "closed", "refused", nil, 0, 0},
+		{"valid", "codex/issue-7-task", "closed", "closed", 7, 1, 1},
+		{"wrong branch", "codex/issue-8-task", "closed", "refused", 7, 0, 1},
+		{"open issue", "codex/issue-7-task", "open", "refused", 7, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &closeFixture{branch: tc.branch, repo: "owner/project", state: "open", issueState: tc.issueState}
+			e := closeExecutor(t, f)
+			payload := map[string]any{"number": 1}
+			if tc.issue != nil {
+				payload["issue"] = tc.issue
+			}
+			result, err := e.closeRequestedPull(context.Background(), monitorRequest{ID: "201-aabbccdd", Repo: "owner/project", Payload: encode(payload)})
+			if err != nil || result["status"] != tc.want || f.closes != tc.closes || f.comments != tc.comments {
+				t.Fatalf("result=%v err=%v closes=%d comments=%d", result, err, f.closes, f.comments)
+			}
+		})
+	}
+}
+
+func TestDirectPRCloseReplay(t *testing.T) {
+	f := &closeFixture{branch: "chat/request", repo: "owner/project", state: "open"}
+	e := closeExecutor(t, f)
+	r := monitorRequest{ID: "202-aabbccdd", Kind: "pr_close", Repo: "owner/project", Payload: encode(map[string]any{"number": 1})}
+	p, err := e.loadRequest(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := e.closeRequestedPull(context.Background(), p.Request)
+	if err != nil || first["status"] != "closed" || f.closes != 1 {
+		t.Fatalf("first=%v err=%v closes=%d", first, err, f.closes)
+	}
+	// Simulate interruption after the remote close but before result persistence.
+	p, err = e.loadRequest(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := e.closeRequestedPull(context.Background(), p.Request)
+	if err != nil || second["status"] != "already_closed" || f.closes != 1 {
+		t.Fatalf("second=%v err=%v closes=%d", second, err, f.closes)
+	}
+	if err := e.saveRequestResult(p, second, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.next = &r
+	e.Config.Host = "fixture"
+	e.Config.Repositories = []Repository{{Name: r.Repo}}
+	e.Config.Assignments.Implementers = map[string][]string{r.Repo: {"fixture"}}
+	f.failDelivery = true
+	if err := e.processRequests(context.Background(), []string{r.Repo}, []string{"pr_close"}, false, nil); err == nil {
+		t.Fatal("delivery should fail")
+	}
+	f.failDelivery = false
+	e.requestsNext = time.Time{}
+	if err := e.processRequests(context.Background(), []string{r.Repo}, []string{"pr_close"}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.resultPosts) != 2 || string(f.resultPosts[0]) != string(f.resultPosts[1]) || f.closes != 1 || f.comments != 0 {
+		t.Fatalf("posts=%s closes=%d comments=%d", f.resultPosts, f.closes, f.comments)
+	}
 }
 
 func TestRequestedPatchPublishesExactContentAndResumesWithoutDuplicate(t *testing.T) {

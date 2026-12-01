@@ -361,10 +361,12 @@ func productPath(arg ast.Expr, values map[string][]ast.Expr) bool {
 		if strings.Contains(lower, "testdata") || strings.Contains(lower, "fixtures") {
 			return false
 		}
-		for _, suffix := range []string{".go", ".md", ".sh"} {
+		for _, suffix := range []string{".go", ".md", ".sh", ".yaml", ".yml", ".json", ".mts"} {
 			product = product || strings.HasSuffix(lower, suffix)
 		}
-		product = product || strings.Contains(lower, "openapi") || strings.Contains(lower, "readme")
+		for _, name := range []string{"openapi", "readme", "dockerfile"} {
+			product = product || strings.Contains(lower, name)
+		}
 	}
 	return product
 }
@@ -902,6 +904,38 @@ func readShipped(t *testing.T) {
 	}
 }
 
+func TestCompose(t *testing.T) {
+	b, _ := os.ReadFile("../../deploy/" + "compose.yaml")
+	if strings.Contains(string(b), "x") {
+	}
+}
+
+func TestComposeShort(t *testing.T) {
+	b, _ := os.ReadFile("../../deploy/compose.yml")
+	if strings.Contains(string(b), "x") {
+	}
+}
+
+func TestManifest(t *testing.T) {
+	for _, name := range []string{"package.json"} {
+		b, _ := os.ReadFile(filepath.Join("..", "..", name))
+		if strings.Contains(string(b), "x") {
+		}
+	}
+}
+
+func TestModule(t *testing.T) {
+	b, _ := os.ReadFile("../../scripts/check.mts")
+	if strings.Contains(string(b), "x") {
+	}
+}
+
+func TestDockerfile(t *testing.T) {
+	b, _ := os.ReadFile(filepath.Join("..", "..", "Dockerfile.tools"))
+	if strings.Contains(string(b), "x") {
+	}
+}
+
 func TestFixture(t *testing.T) {
 	b, _ := os.ReadFile("testdata/a.go")
 	if strings.Contains(string(b), "x") {
@@ -1105,11 +1139,16 @@ func TestDetectionAndAllowlist(t *testing.T) {
 		"sample_test.go|" + wholeFile + "|b:go/parser",
 		"sample_test.go|TestClosureSkip|" + markEnvSkip,
 		"sample_test.go|TestCompare|" + markLegacy,
+		"sample_test.go|TestComposeShort|" + markProduct,
+		"sample_test.go|TestCompose|" + markProduct,
 		"sample_test.go|TestDisabled|" + markSkipped,
+		"sample_test.go|TestDockerfile|" + markProduct,
 		"sample_test.go|TestElseIfChain|" + markEnvSkip,
 		"sample_test.go|TestLogThenReturn|" + markEnvSkip,
 		"sample_test.go|TestLookupElse|" + markEnvSkip,
+		"sample_test.go|TestManifest|" + markProduct,
 		"sample_test.go|TestMeasure|" + markEnvSkip,
+		"sample_test.go|TestModule|" + markProduct,
 		"sample_test.go|TestRead|" + markProduct,
 		"sample_test.go|TestRealEnvironment|" + markEnvSkip,
 		"sample_test.go|TestReturnUnlessSet|" + markEnvSkip,

@@ -5,12 +5,9 @@ import (
 	"encoding/json"
 	"issue-desk-worker/internal/gitwork"
 	"issue-desk-worker/internal/jobspec"
-	"issue-desk-worker/internal/journal"
-	"issue-desk-worker/internal/providers"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -164,34 +161,6 @@ func TestReviewHoldSummaryPlacesReasonsFirst(t *testing.T) {
 	}
 }
 
-func TestReviewPromptMatchesShippedSchema(t *testing.T) {
-	prompt := reviewPrompt(Descriptor{}, "", "", &journal.Record{}, gitwork.Snapshot{}, "diff")
-	var schema struct {
-		Required   []string                   `json:"required"`
-		Properties map[string]json.RawMessage `json:"properties"`
-	}
-	if err := json.Unmarshal(providers.Schema(true), &schema); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"userJudgments", "resolvableUncertainties", "recordOnly"} {
-		if !strings.Contains(prompt, name) || !slices.Contains(schema.Required, name) || schema.Properties[name] == nil {
-			t.Fatalf("契約に %s がありません", name)
-		}
-	}
-	if slices.Contains(schema.Required, "uncertainties") || schema.Properties["uncertainties"] != nil {
-		t.Fatal("旧欄を新規回答に要求しました")
-	}
-	// 留意点の置き場は、プロンプトと回答契約の説明の両方でAIへ伝える。説明を足しても回答の検証は変わらない。
-	for _, name := range []string{"postMergeChecks", "userJudgments", "resolvableUncertainties"} {
-		var field struct {
-			Description string `json:"description"`
-		}
-		if err := json.Unmarshal(schema.Properties[name], &field); err != nil || field.Description == "" || !strings.Contains(prompt, name) {
-			t.Fatalf("%s の説明がありません: %v", name, err)
-		}
-	}
-}
-
 func TestPermissionApprovedContentKeepsHoldWithoutAValidRecord(t *testing.T) {
 	d := Descriptor{Descriptor: jobspec.Descriptor{View: map[string]json.RawMessage{"permissionApproval": json.RawMessage(`{"id":"approval","head":"abc","pr":7,"files":["a"],"resumePublication":true,"issuePosted":true,"prPosted":false,"approvalStatement":"ok","approvedFrom":"token"}`)}}}
 	if permissionApprovedContent(context.Background(), nil, d, "abc", 7, []string{"a"}) {
@@ -244,6 +213,47 @@ func TestSecretPublicationBoundaries(t *testing.T) {
 				t.Fatalf("file rejected = %v", got)
 			}
 		})
+	}
+}
+
+func pendingSecretError(t *testing.T, secret, value string) string {
+	t.Helper()
+	root, err := os.MkdirTemp(".", ".pending-secret-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s: %v", out, err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "nested", "change.txt"), []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &gitwork.Workspace{Config: gitwork.Config{Git: "git"}, Tree: root}
+	err = (&Executor{secret: secret}).validatePending(context.Background(), w)
+	if err == nil {
+		t.Fatal("資格情報を含む変更が拒否されませんでした")
+	}
+	return err.Error()
+}
+
+func TestValidatePendingReportsLiteralPath(t *testing.T) {
+	value := "idh_" + strings.Repeat("a", 20)
+	message := pendingSecretError(t, "", value)
+	if !strings.Contains(message, "nested/change.txt") || !strings.Contains(message, "literal") || strings.Contains(message, value) {
+		t.Fatal("相対パスと種類の通知、または値の秘匿に失敗しました")
+	}
+}
+
+func TestValidatePendingReportsWorkerSecretPath(t *testing.T) {
+	for _, value := range []string{"worker-" + strings.Repeat("b", 24), "idh_" + strings.Repeat("c", 20)} {
+		message := pendingSecretError(t, value, value)
+		if !strings.Contains(message, "nested/change.txt") || !strings.Contains(message, "worker-secret") || !strings.Contains(message, "書き写していないか確かめる") || strings.Contains(message, value) {
+			t.Fatal("相対パス、種類と確認案内の通知、または値の秘匿に失敗しました")
+		}
 	}
 }
 

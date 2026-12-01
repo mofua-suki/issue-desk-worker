@@ -18,14 +18,17 @@ import (
 )
 
 type Repository struct {
-	NativeNetwork      bool     `json:"nativeNetwork,omitempty"`
-	NativeToolRoots    []string `json:"nativeToolRoots,omitempty"`
-	NativeTestHost     string   `json:"nativeTestHost,omitempty"`
-	Provider           string   `json:"provider"`
-	Name               string   `json:"name"`
-	AutoMerge          bool     `json:"autoMerge"`
-	TestCommand        []string `json:"testCommand"`
-	SetupCommand       []string `json:"setupCommand"`
+	NativeNetwork   bool     `json:"nativeNetwork,omitempty"`
+	NativeToolRoots []string `json:"nativeToolRoots,omitempty"`
+	NativeTestHost  string   `json:"nativeTestHost,omitempty"`
+	Provider        string   `json:"provider"`
+	Name            string   `json:"name"`
+	AutoMerge       bool     `json:"autoMerge"`
+	TestCommand     []string `json:"testCommand"`
+	SetupCommand    []string `json:"setupCommand"`
+	// FormatCommand is an optional formatter run before the fixed test, in the same sandbox,
+	// for repositories whose formatter is not at the tree root (for example client/ and server/).
+	FormatCommand      []string `json:"formatCommand,omitempty"`
 	TestTimeoutSeconds int      `json:"testTimeoutSeconds"`
 }
 type Model struct {
@@ -69,6 +72,7 @@ type Fleet struct {
 		Tiers map[string]Model `json:"tiers"`
 	} `json:"implementation"`
 	Review struct {
+		Provider            string `json:"provider"`
 		ClaudeModel         string `json:"claudeModel"`
 		AntigravityReviewer string `json:"antigravityReviewer"`
 		Tiers               map[string]struct {
@@ -103,7 +107,8 @@ type Setting struct {
 type Configuration struct {
 	// AssignmentHost is the host whose own assignment fields (HostRole,
 	// TestRepositories) apply; empty means Host.
-	AssignmentHost string `json:"-"`
+	AssignmentHost    string   `json:"-"`
+	SelectedProviders []string `json:"-"`
 	// SettingsVersion is the version of the shared settings snapshot.
 	SettingsVersion string `json:"-"`
 	Fleet
@@ -184,13 +189,20 @@ func (c Configuration) SettingsFor(provider, tier string, review bool) (string, 
 		return "", "", "", errors.New("実行先が不正です")
 	}
 	if review {
-		if provider == "antigravity" && c.Review.AntigravityReviewer == "claude" {
-			provider = "codex"
-		}
-		if provider == "codex" {
-			provider = "claude"
-		} else {
-			provider = "codex"
+		switch c.Review.Provider {
+		case "codex", "claude", "antigravity":
+			provider = c.Review.Provider
+		case "", "opposite":
+			if provider == "antigravity" && c.Review.AntigravityReviewer == "claude" {
+				provider = "codex"
+			}
+			if provider == "codex" {
+				provider = "claude"
+			} else {
+				provider = "codex"
+			}
+		default:
+			return "", "", "", errors.New("レビュー担当が不正です")
 		}
 	}
 	// An explicit temporary disable moves the affected work to the other configured provider.
@@ -200,10 +212,18 @@ func (c Configuration) SettingsFor(provider, tier string, review bool) (string, 
 	}
 	_ = json.Unmarshal(setting.Value, &disabled)
 	if configured && (disabled.Until.After(time.Now()) || setting.Until.After(time.Now())) {
+		if review && c.Review.Provider != "" && c.Review.Provider != "opposite" {
+			return "", "", "", errors.New("指定されたレビュー担当は無効です")
+		}
 		if provider == "codex" {
 			provider = "claude"
 		} else if provider == "claude" {
 			provider = "codex"
+		}
+	}
+	if review && c.Review.Provider != "" && c.Review.Provider != "opposite" {
+		if (provider == "codex" && c.Codex == "") || (provider == "claude" && c.Claude == "") {
+			return "", "", "", errors.New("指定されたレビュー担当が設定されていません")
 		}
 	}
 	effort := c.Effort

@@ -262,6 +262,16 @@ func boundFinalResult(epoch int64, state *intake.State) error {
 		}
 	}
 	state.Result = encode(result)
+	// fixedTest.diagnostic は fixedTestDiagnostic と同じ中身（finish が両方へ入れる）なので、報告を省く前に
+	// 重複を外す。引き継ぎでは seedContinuationEvidence が fixedTestDiagnostic から戻す。受付リポジトリの
+	// 固定テストの結果は約16KBあり、重複を残したまま実装報告（implementationResult）を省いていた。
+	if !fits() {
+		if tested, ok := result["fixedTest"].(map[string]any); ok && tested["diagnostic"] != nil && result["fixedTestDiagnostic"] != nil &&
+			bytes.Equal(encode(tested["diagnostic"]), encode(result["fixedTestDiagnostic"])) {
+			delete(tested, "diagnostic")
+		}
+	}
+	state.Result = encode(result)
 	// 保持データを損失なく詰めただけの結果。省略を加える前の形として残す。
 	packed := state.Result
 	for _, key := range []string{"previousImplementationResult", "previousReview", "implementationResult", "review", "fixedTest"} {

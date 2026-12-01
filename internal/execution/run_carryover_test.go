@@ -25,7 +25,7 @@ func holdingReview(f *pipelineFixture) *[]string {
 		*prompts = append(*prompts, req.Prompt)
 		answer, err := base(ctx, req)
 		if req.Review {
-			answer.JSON = encode(map[string]any{"decision": "hold", "summary": "要約だけ", "breaking": true, "tooLarge": false, "findings": []string{carriedFinding}, "findingKinds": []string{"acceptance"}, "findingSeverities": []string{"minor"}, "findingSpecs": []any{}, "followups": []string{}, "followupSpecs": []any{}, "improvements": []string{}, "postMergeChecks": []string{}, "userJudgments": []string{}, "resolvableUncertainties": []string{}, "repeatedNotes": []string{}})
+			answer.JSON = encode(map[string]any{"decision": "hold", "summary": "要約だけ", "breaking": true, "tooLarge": false, "findings": []string{carriedFinding}, "findingKinds": []string{"acceptance"}, "findingSeverities": []string{"minor"}, "findingSpecs": []any{}, "followups": []string{}, "improvements": []string{}, "postMergeChecks": []string{}, "userJudgments": []string{}, "resolvableUncertainties": []string{}, "repeatedNotes": []string{}})
 		}
 		return answer, err
 	}

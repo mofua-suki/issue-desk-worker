@@ -14,6 +14,8 @@ import (
 )
 
 type Executor struct {
+	intakeTestOnce   sync.Once
+	intakeTestSlot   chan struct{}
 	settingsSnapshot *settingsSnapshot
 	holdsMu          sync.Mutex
 	holds            hostHolds
@@ -80,7 +82,11 @@ func New(ctx context.Context, config Configuration, api *intake.Client) (*Execut
 		store.Close()
 		return nil, startupError("volume", err)
 	}
-	reports, err := providers.PreflightReport(ctx, config.Codex, config.Claude)
+	antigravity := ""
+	if config.Antigravity != nil {
+		antigravity = config.Antigravity.Command
+	}
+	reports, err := providers.SelectedPreflightReport(ctx, config.Codex, config.Claude, antigravity, config.SelectedProviders)
 	if err != nil {
 		store.Close()
 		return nil, startupError("cli", err)
@@ -105,6 +111,14 @@ func (e *Executor) Capabilities() map[string]any {
 	}
 	if e.Config.Antigravity != nil {
 		names = append(names, "antigravity")
+	}
+	if e.Config.SelectedProviders != nil {
+		names = make([]string, 0, len(e.cliVersions))
+		for _, report := range e.cliVersions {
+			if name, ok := report["cli"].(string); ok {
+				names = append(names, name)
+			}
+		}
 	}
 	return map[string]any{"executionPlanVersion": 1, "environment": e.executionCapabilities(), "platform": "linux", "providers": names, "repositories": repos, "workerTokenKind": "worker"}
 }

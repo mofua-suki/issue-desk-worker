@@ -8,7 +8,7 @@ import (
 	"issue-desk-worker/internal/providers"
 )
 
-// 出荷契約の固定レビューを通常の実行経路に通し、承認後の後続案まで残ることを確認する。
+// 外部確認だけを改善点に挙げた承認レビューでは、停止せずマージし、改善点をレビューに記録し、後続案は作らないことを確認する。
 func TestExternalCheckOnlyReviewRemainsRecorded(t *testing.T) {
 	f := newPipeline(t, "approve")
 	base := f.Executor.Call
@@ -16,7 +16,7 @@ func TestExternalCheckOnlyReviewRemainsRecorded(t *testing.T) {
 	f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
 		a, err := base(ctx, req)
 		if req.Review {
-			a.JSON = json.RawMessage(`{"decision":"approve","summary":"外部DBの接続は未確認","breaking":false,"tooLarge":false,"findings":[],"findingKinds":[],"findingSeverities":[],"findingSpecs":[],"followups":[],"followupSpecs":[],"improvements":["外部DBとの接続は実装PCでは未確認。配備後に接続試験を行う"],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":[]}`)
+			a.JSON = json.RawMessage(`{"decision":"approve","summary":"外部DBの接続は未確認","breaking":false,"tooLarge":false,"findings":[],"findingKinds":[],"findingSeverities":[],"findingSpecs":[],"followups":[],"improvements":["外部DBとの接続は実装PCでは未確認。配備後に接続試験を行う"],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":[]}`)
 		}
 		return a, err
 	}

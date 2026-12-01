@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -26,12 +27,20 @@ func testPath(name string) bool {
 	}
 	return strings.HasSuffix(name, "_test.go")
 }
+func credentialPath(name string) bool {
+	return name == "config.local.json" || name == ".env" || strings.HasPrefix(name, "private/") || strings.HasPrefix(name, "runtime/") || strings.Contains(name, "/.credentials") || strings.HasPrefix(name, ".ssh/")
+}
+
+type pendingCredentialError struct{ path, kind, message string }
+
+func (e *pendingCredentialError) Error() string { return e.message }
+
 func validateSnapshot(s gitwork.Snapshot) error {
 	for _, name := range s.Paths {
 		if name == ".claude-staged" || strings.HasPrefix(name, ".claude-staged/") {
 			return errors.New(".claude-stagedはコミットできません")
 		}
-		if name == "config.local.json" || name == ".env" || strings.HasPrefix(name, "private/") || strings.HasPrefix(name, "runtime/") || strings.Contains(name, "/.credentials") || strings.HasPrefix(name, ".ssh/") {
+		if credentialPath(name) {
 			return errors.New("資格情報・実行状態に該当する変更は公開できません")
 		}
 		if filepath.IsAbs(name) || strings.HasPrefix(filepath.Clean(name), "..") {
@@ -176,6 +185,14 @@ func (e *Executor) validatePending(ctx context.Context, w *gitwork.Workspace) er
 		return err
 	}
 	if err := validateSnapshot(gitwork.Snapshot{Paths: paths}); err != nil {
+		for _, name := range paths {
+			if credentialPath(name) && validateSnapshot(gitwork.Snapshot{Paths: []string{name}}).Error() == err.Error() {
+				return &pendingCredentialError{e.redact(name), "credential-path", err.Error()}
+			}
+			if validateSnapshot(gitwork.Snapshot{Paths: []string{name}}) != nil {
+				break
+			}
+		}
 		return err
 	}
 	if err := w.ValidateFiles(paths); err != nil {
@@ -195,9 +212,13 @@ func (e *Executor) validatePending(ctx context.Context, w *gitwork.Workspace) er
 			n, readErr := file.Read(buffer)
 			if n > 0 {
 				data := append(tail, buffer[:n]...)
-				if secretLiteral.Match(data) || (e.secret != "" && bytes.Contains(data, []byte(e.secret))) {
+				if e.secret != "" && bytes.Contains(data, []byte(e.secret)) {
 					file.Close()
-					return errors.New("変更したファイルに資格情報らしい値があります")
+					return &pendingCredentialError{e.redact(name), "worker-secret", fmt.Sprintf("変更したファイル %q に資格情報らしい値があります (worker-secret)。Workerの資格情報の値が作業ツリーのファイルに入った。設定やトークンのファイルを読んで書き写していないか確かめる", e.redact(name))}
+				}
+				if secretLiteral.Match(data) {
+					file.Close()
+					return &pendingCredentialError{e.redact(name), "literal", fmt.Sprintf("変更したファイル %q に資格情報らしい値があります (literal)", e.redact(name))}
 				}
 				if len(data) > 1024 {
 					tail = append([]byte{}, data[len(data)-1024:]...)

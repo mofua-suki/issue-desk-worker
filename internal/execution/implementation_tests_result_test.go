@@ -207,6 +207,7 @@ func TestFixedTestRerun(t *testing.T) {
 			e, r, d, _ := completionFixture(t)
 			r.Result = implementationFixture()
 			r.Stage = "test"
+			r.Timing = &journal.StageTiming{Generation: r.Generation, Epoch: r.Epoch}
 			repo, runs := countingTest(t, 1, tc.sleep)
 			calls := 0
 			e.Call = func(context.Context, providers.Request) (providers.Answer, error) {
@@ -221,6 +222,11 @@ func TestFixedTestRerun(t *testing.T) {
 			}
 			if !strings.Contains(got.Detail, "不安定な失敗（再実行で合格）") || !strings.Contains(got.Detail, "1回目="+tc.first) {
 				t.Fatalf("detail=%q", got.Detail)
+			}
+			// 各回の記録にも再実行の印と1回目の要点を残し、後の固定テストで r.Test が上書きされても数えられるようにする。
+			tests := saved.Timing.FixedTests
+			if len(tests) != 2 || tests[0].Rerun || tests[0].Passed || !tests[1].Rerun || !tests[1].Passed || !strings.Contains(tests[1].FirstFailure, tc.first) {
+				t.Fatalf("fixed tests: %+v", tests)
 			}
 		})
 	}
@@ -260,6 +266,72 @@ func TestFixedTestRerun(t *testing.T) {
 			t.Fatalf("state=%+v err=%v calls=%d runs=%d test=%s", state, err, calls, runs(), r.Test)
 		}
 	})
+}
+
+// 固定テストの出力が上限を超えて中断したときは、同じ木で流し直さずに修復へ回し、修復の材料の
+// 先頭に中断の理由を置く。出力の上限超過は流し直しても同じ結果で、抜粋は出力の末尾寄りのため。
+func TestFixedTestOutputLimitRepairsWithoutRerun(t *testing.T) {
+	e, r, d, _ := completionFixture(t)
+	r.Result = implementationFixture()
+	r.Stage = "test"
+	marker := filepath.Join(t.TempDir(), "runs")
+	script := `printf x >> "$1"; yes output | head -c 9437184`
+	repo := Repository{TestCommand: []string{"/bin/sh", "-c", script, "sh", marker}, TestTimeoutSeconds: 30}
+	var repairInput string
+	e.Call = func(_ context.Context, req providers.Request) (providers.Answer, error) {
+		repairInput = req.Prompt
+		return providers.Answer{}, errors.New("repair stopped")
+	}
+	state, err := e.implementationTestResult(context.Background(), d, repo, r, "repair", nil)
+	runs, readErr := os.ReadFile(marker)
+	if err != nil || readErr != nil || state == nil || len(runs) != 1 {
+		t.Fatalf("state=%+v err=%v runs=%q", state, err, runs)
+	}
+	var got TestResult
+	if json.Unmarshal(r.Test, &got) != nil || got.Passed || !strings.HasPrefix(got.Detail, outputLimitNote) || !strings.Contains(repairInput, outputLimitNote) {
+		t.Fatalf("detail=%.200q", got.Detail)
+	}
+}
+
+// ビルド・静的検査だけの不合格は同じ木で流し直しても変わらないので、再実行せずに修復へ回す。
+// テストの失敗を含む出力やテストの段の不合格は、不安定なテストの可能性があるので従来どおり1回流し直す。
+func TestFixedTestStaticFailureRepairsWithoutRerun(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output string
+		runs   int
+	}{
+		{"deadcode", "internal/a/a.go:12:6: unreachable func: unused", 1},
+		{"staticcheck", "internal/a/a.go:3:2: this value of err is never used (SA4006)", 1},
+		{"go vet", "# example/a\n./a.go:7:2: fmt.Printf format %d has arg s of wrong type string", 1},
+		{"build failed", "# example/a [example/a.test]\n./a_test.go:9:3: undefined: missing\nFAIL\texample/a [build failed]", 1},
+		{"static stage", "stage=ts-lint start=2026-11-28T00:00:00Z\nerror  unused variable\nstage=ts-lint end=2026-11-28T00:00:05Z duration=5s exit=1", 1},
+		{"static stage with a failing test", "stage=go-quality end=2026-11-28T00:00:05Z duration=5s exit=1\n--- FAIL: TestFlaky (0.00s)\nFAIL\texample/a\t0.01s", 2},
+		{"test stage", "stage=root-test end=2026-11-28T00:00:05Z duration=5s exit=1", 2},
+		{"static stage stopped by a download failure", "go: downloading honnef.co/go/tools v0.8.2\ngo: honnef.co/go/tools@v0.8.2: Get \"https://proxy.golang.org/x\": dial tcp: i/o timeout\nstage=go-quality end=2026-11-28T00:00:05Z duration=5s exit=1", 2},
+		{"static stage killed", "Killed\nstage=go-vet end=2026-11-28T00:00:05Z duration=5s exit=137", 2},
+		{"static stage timed out", "stage=client-build end=2026-11-28T00:00:05Z duration=5s exit=124", 2},
+		{"static stage with a failing node test", "stage=ts-lint end=2026-11-28T00:00:05Z duration=5s exit=1\nnot ok 1 - flaky case", 2},
+		{"panic in a test", "panic: boom\n\t/src/a.go:12 +0x1d\nFAIL\texample/a\t0.01s", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, r, d, _ := completionFixture(t)
+			r.Result = implementationFixture()
+			r.Stage = "test"
+			marker := filepath.Join(t.TempDir(), "runs")
+			repo := Repository{TestCommand: []string{"/bin/sh", "-c", `printf x >> "$1"; printf '%b\n' "$2" >&2; exit 1`, "sh", marker, tc.output}, TestTimeoutSeconds: 10}
+			repairs := 0
+			e.Call = func(context.Context, providers.Request) (providers.Answer, error) {
+				repairs++
+				return providers.Answer{}, errors.New("repair stopped")
+			}
+			state, err := e.implementationTestResult(context.Background(), d, repo, r, "repair", nil)
+			runs, readErr := os.ReadFile(marker)
+			if err != nil || readErr != nil || state == nil || state.Status != "failed" || repairs != 1 || len(runs) != tc.runs || r.FixedTestFailures != 1 {
+				t.Fatalf("state=%+v err=%v repairs=%d runs=%q failures=%d", state, err, repairs, runs, r.FixedTestFailures)
+			}
+		})
+	}
 }
 
 // committedTree makes r.Tree a clean commit so the preparer path can verify the head.

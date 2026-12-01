@@ -105,7 +105,7 @@ func TestAntigravityAutomaticReviewReturnsSwitchAndReviewOpposite(t *testing.T) 
 		if r.Review {
 			reviews++
 			if reviews <= 2 {
-				a.JSON = encode(map[string]any{"decision": "hold", "summary": "修正が必要", "breaking": false, "tooLarge": false, "findings": []string{[]string{"第一の回帰を修正", "第二の回帰を修正"}[reviews-1]}, "findingKinds": []string{"regression"}, "findingSeverities": []string{"blocking"}, "findingSpecs": []any{}, "followups": []string{}, "followupSpecs": []any{}, "improvements": []string{}, "postMergeChecks": []string{}, "userJudgments": []string{}, "resolvableUncertainties": []string{}})
+				a.JSON = encode(map[string]any{"decision": "hold", "summary": "修正が必要", "breaking": false, "tooLarge": false, "findings": []string{[]string{"第一の回帰を修正", "第二の回帰を修正"}[reviews-1]}, "findingKinds": []string{"regression"}, "findingSeverities": []string{"blocking"}, "findingSpecs": []any{}, "followups": []string{}, "improvements": []string{}, "postMergeChecks": []string{}, "userJudgments": []string{}, "resolvableUncertainties": []string{}})
 			}
 		}
 		return a, err

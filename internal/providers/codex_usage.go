@@ -137,7 +137,15 @@ func codexContextUsage(home, session string, started time.Time, resumed bool, b 
 			return Usage{}
 		}
 	}
-	var max, last, calls int64
+	// 文脈の合計は、受付の集計（server/internal/ai/rollout_usage.go）と同じく、各回の
+	// last_token_usage.input_tokens の和にする。使用量の更新で同じ計測が繰り返された行
+	// （total_token_usage が前の行と同じ）は数えない。
+	// 比べる元は、再開した会話では再開前の累計（受付と同じく input・cached・output の3つ）にする。
+	var max, total, calls int64
+	previous, havePrevious := codexUsagePoint{}, false
+	if resumed {
+		previous, havePrevious = b.point, true
+	}
 	for _, line := range lines {
 		var e struct {
 			Type    string `json:"type"`
@@ -163,6 +171,12 @@ func codexContextUsage(home, session string, started time.Time, resumed bool, b 
 		if !exists || string(raw) == "null" {
 			continue
 		}
+		if point, token, _ := codexUsageLine(line); token {
+			if havePrevious && point == previous {
+				continue
+			}
+			previous, havePrevious = point, true
+		}
 		var lastUsage map[string]json.RawMessage
 		if json.Unmarshal(raw, &lastUsage) != nil || lastUsage == nil {
 			return Usage{}
@@ -175,16 +189,16 @@ func codexContextUsage(home, session string, started time.Time, resumed bool, b 
 		if n == nil {
 			return Usage{}
 		}
-		last = *n
-		if calls == 0 || last > max {
-			max = last
+		if calls == 0 || *n > max {
+			max = *n
 		}
+		total += *n
 		calls++
 	}
 	if calls == 0 {
 		return Usage{}
 	}
-	return Usage{ContextMaxTokens: &max, ContextTotalTokens: &last, Calls: &calls}
+	return Usage{ContextMaxTokens: &max, ContextTotalTokens: &total, Calls: &calls}
 }
 
 // token_count.info.total_token_usage is cumulative, including prior turns.
