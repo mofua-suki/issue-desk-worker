@@ -69,7 +69,8 @@ func recordState(r *journal.Record, status, reason, head string, view map[string
 	state := intake.State{Status: status, HoldReason: reason, Branch: r.Branch, HeadSHA: head, View: encode(view), Result: result}
 	if r.ExecutionPlanSHA != "" && !r.IntakeMergeRecovery {
 		var measured TestResult
-		if json.Unmarshal(r.Test, &measured) == nil && measured.Passed && measured.Observation != nil {
+		_, continuationHold := view["continuationHead"]
+		if !(status == "held" && continuationHold) && json.Unmarshal(r.Test, &measured) == nil && measured.Passed && measured.Observation != nil {
 			state.ControllerTest = encode(map[string]any{"planSHA": r.ExecutionPlanSHA, "test": json.RawMessage(r.Test)})
 		}
 		if hasJSON(r.ExecutionReport) {
@@ -261,6 +262,10 @@ func (e *Executor) finish(r *journal.Record, status, reason, summary string, vie
 	}
 	if view == nil {
 		view = map[string]any{}
+	}
+	// 受付は view を合成して取り込むので、未完了の保留でない終わり方では目印を null にして前回の値を消す。
+	if _, ok := view["incompleteHold"]; !ok {
+		view["incompleteHold"] = nil
 	}
 	if hasJSON(r.ProviderHold) {
 		view["usageLimit"] = json.RawMessage(r.ProviderHold)

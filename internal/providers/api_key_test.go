@@ -101,7 +101,7 @@ func TestAPIKeyModeCallBoundaries(t *testing.T) {
 					event = map[string]any{"type": "result", "is_error": true, "result": "credit balance is too low"}
 				case "review":
 					r.Review = true
-					event["structured_output"] = json.RawMessage(`{"decision":"approve","summary":"checked","breaking":false,"tooLarge":false,"findings":[],"findingKinds":[],"findingSeverities":[],"findingSpecs":[],"followups":[],"followupSpecs":[],"improvements":[],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":[]}`)
+					event["structured_output"] = json.RawMessage(`{"decision":"approve","summary":"checked","breaking":false,"tooLarge":false,"findings":[],"findingKinds":[],"findingSeverities":[],"findingSpecs":[],"followups":[],"improvements":[],"postMergeChecks":[],"userJudgments":[],"resolvableUncertainties":[]}`)
 				case "invalid-session":
 					r.Session = "invalid session"
 				case "invalid-report":

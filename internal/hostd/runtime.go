@@ -267,22 +267,28 @@ func (r *Runtime) imageDigests(ctx context.Context, image string) ([]string, err
 	}
 	return digests, nil
 }
-func (r *Runtime) verifyDigest(ctx context.Context, t Target) bool {
+
+// verifyDigest は、起動中の compose の image と登録の digest が一致するかを返す。Docker の
+// コマンドが失敗して確かめられなかったときは、その失敗を返す（digest の不一致と区別するため）。
+func (r *Runtime) verifyDigest(ctx context.Context, t Target) (bool, error) {
 	actual, err := r.composeImage(ctx, filepath.Join(r.Config.ClientDir, ".env"), filepath.Join(r.Config.ClientDir, "compose.yaml"))
 	image := t.Registry + "/issue-desk-client" + t.Flavor + ":" + t.Tag
-	if err != nil || actual != image {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if actual != image {
+		return false, nil
 	}
 	digests, err := r.imageDigests(ctx, image)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, digest := range digests {
 		if digest == t.Registry+"/issue-desk-client"+t.Flavor+"@"+t.Digest {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (r *Runtime) Cycle(ctx context.Context) (err error) {

@@ -161,6 +161,7 @@ func decideReview(r *journal.Record, raw json.RawMessage, _ ...bool) (Review, js
 	if oldHead != "" && oldHead != r.Head {
 		if comparable && valid {
 			repeated = repeatedHeavyFindings(previous, current, links)
+			repeated = append(repeated, changedInputFindings(prior, current, repeated)...)
 		} else {
 			repeated = repeatedHeavyFindings(previous, current)
 		}
@@ -420,7 +421,7 @@ func seedPreviousReview(r *journal.Record, d Descriptor, candidates ...json.RawM
 func (r Review) holdSummary(repeated ...string) string {
 	var reasons []string
 	if len(repeated) > 0 {
-		reasons = append(reasons, "修正後も残る指摘: "+strings.Join(repeated, "、"))
+		reasons = append(reasons, "修正後も残る指摘または解釈の確認: "+strings.Join(repeated, "、"))
 	}
 	for _, item := range append(append([]string{}, r.UserJudgments...), r.Uncertainties...) {
 		reasons = append(reasons, "利用者の判断: "+item)

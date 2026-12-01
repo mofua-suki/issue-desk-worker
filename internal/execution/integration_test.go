@@ -25,18 +25,6 @@ import (
 	"issue-desk-worker/internal/providers"
 )
 
-func TestFixtureCommand(t *testing.T) {
-	for _, arg := range os.Args {
-		if arg == "--worker-check-file" {
-			data, err := os.ReadFile("feature.txt")
-			if err != nil || string(data) != "accepted feature\n" {
-				os.Exit(9)
-			}
-			os.Exit(0)
-		}
-	}
-}
-
 // These review results intentionally do not meet the repeated-heavy definition.
 // A later approval ends the fixture so it can verify the intervening retries.
 func TestReviewRetriesForSizeEmptyHoldAndBlockingMinor(t *testing.T) {
@@ -374,6 +362,10 @@ func newPipeline(t *testing.T, mode string) *pipelineFixture {
 			p.Base.SHA = base
 			p.Base.Ref = "main"
 			p.Base.Repo.FullName = "owner/project"
+			// Gitea writes the merge base with each mergeability check; the fixture checks on every read.
+			if out, err := exec.Command("git", "--git-dir", f.bare, "merge-base", base, f.head).Output(); err == nil {
+				p.MergeBase = strings.TrimSpace(string(out))
+			}
 			f.PullReads++
 			if f.MergeCommit != "" && p.Merged {
 				p.MergeCommitSHA = f.MergeCommit
@@ -605,7 +597,7 @@ func newPipeline(t *testing.T, mode string) *pipelineFixture {
 				decision = "hold"
 				breaking = true
 			}
-			answer.JSON = encode(map[string]any{"decision": decision, "summary": "検査結果", "breaking": breaking, "tooLarge": false, "findings": []string{}, "findingKinds": []string{}, "findingSeverities": []string{}, "findingSpecs": []any{}, "followups": []string{}, "followupSpecs": []any{}, "improvements": []string{}, "postMergeChecks": []string{}, "userJudgments": []string{}, "resolvableUncertainties": []string{}})
+			answer.JSON = encode(map[string]any{"decision": decision, "summary": "検査結果", "breaking": breaking, "tooLarge": false, "findings": []string{}, "findingKinds": []string{}, "findingSeverities": []string{}, "findingSpecs": []any{}, "followups": []string{}, "improvements": []string{}, "postMergeChecks": []string{}, "userJudgments": []string{}, "resolvableUncertainties": []string{}})
 		}
 		return answer, nil
 	}

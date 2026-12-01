@@ -53,7 +53,7 @@ func New(root string, source Source) *Meter {
 		source.Cores = func() (int, error) { return availableCores(source.ReadFile) }
 	}
 	if source.GPU == nil {
-		source.GPU = readGPU
+		source.GPU = newGPUReader()
 	}
 	return &Meter{root: root, source: source, gpu: gpuSampler{read: source.GPU}}
 }

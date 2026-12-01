@@ -9,7 +9,8 @@ import (
 )
 
 func (c Config) Input(ctx context.Context, dir, input string, args ...string) (process.Result, error) {
-	return process.Run(ctx, c.Git, c.args(args...), process.Options{Dir: dir, Input: input, Timeout: 5 * time.Minute, Env: map[string]string{"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}})
+	out, err := process.Run(ctx, c.Git, c.args(args...), process.Options{Dir: dir, Input: input, Timeout: 5 * time.Minute, Env: map[string]string{"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}})
+	return c.redactResult(out), err
 }
 
 // InputChecked is Input that turns a non-zero exit into CommandError.

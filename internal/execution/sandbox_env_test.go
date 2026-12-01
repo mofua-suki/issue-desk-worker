@@ -134,7 +134,13 @@ func TestSandboxEnvIntakeBrowserTools(t *testing.T) {
 	}
 	e := &Executor{Config: Configuration{Fleet: Fleet{RuntimeDir: runtimeDir, Codex: sandbox}}}
 	for _, repo := range []string{"mofua-suki/issue-desk-intake", "owner/project"} {
-		out, err := e.sandbox(context.Background(), &journal.Record{Repo: repo, Tree: dir}, []string{"/bin/true"}, 10)
+		// 整形・依存の取得などの段の入口は、ブラウザ試験の道具を渡さない。
+		other, err := e.sandbox(context.Background(), &journal.Record{Repo: repo, Tree: dir}, []string{"/bin/true"}, 10)
+		if err != nil || other.Code != 0 || strings.TrimSpace(other.Out) != "unset\nunset" {
+			t.Fatalf("sandbox %s: %v, code %d, out %q", repo, err, other.Code, other.Out)
+		}
+		// 固定テスト本体の入口。
+		out, err := e.sandboxRun(context.Background(), &journal.Record{Repo: repo, Tree: dir}, []string{"/bin/true"}, 10, true)
 		if err != nil || out.Code != 0 {
 			t.Fatalf("sandbox %s: %v, code %d", repo, err, out.Code)
 		}

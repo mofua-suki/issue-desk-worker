@@ -30,7 +30,7 @@ func (e *Executor) setup(ctx context.Context, repo Repository, r *journal.Record
 	}
 	defer func() { result = errors.Join(result, finishArtifacts()) }()
 	if len(repo.SetupCommand) > 0 {
-		out, err := e.timedSandbox(ctx, r, steps, 0, repo.SetupCommand, e.Config.TestTimeoutSeconds)
+		out, err := e.timedSandbox(ctx, r, steps, 0, repo.SetupCommand, e.Config.TestTimeoutSeconds, false)
 		if err != nil {
 			return err
 		}
@@ -45,7 +45,7 @@ func (e *Executor) setup(ctx context.Context, repo Repository, r *journal.Record
 			}
 		}
 		args := []string{e.Config.PNPM, "install", "--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile", "--config.minimum-release-age=20160"}
-		out, err := e.timedSandbox(ctx, r, steps, 1, args, e.Config.TestTimeoutSeconds)
+		out, err := e.timedSandbox(ctx, r, steps, 1, args, e.Config.TestTimeoutSeconds, false)
 		if err != nil {
 			return err
 		}

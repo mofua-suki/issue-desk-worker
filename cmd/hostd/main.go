@@ -38,6 +38,12 @@ func main() {
 	if flags.Parse(os.Args[1:]) != nil {
 		os.Exit(2)
 	}
+	// 位置引数は受け付けない。flag は最初の位置引数で解析を止めるので、打ち間違えたサブコマンド
+	// （例 update-noww）の後ろの --config が読まれず、既定の設定で周期処理が走ってしまうため。
+	if flags.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "知らない引数です: %s（使えるのは --config・--check、または update-now・live-check）\n", flags.Arg(0))
+		os.Exit(2)
+	}
 	if *config == "" {
 		exe, err := os.Executable()
 		if err != nil {

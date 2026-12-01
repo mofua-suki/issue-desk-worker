@@ -19,7 +19,7 @@
 
 負荷のサンプルは5秒周期で、生存の送信周期とは独立する。CPUはuser・nice・sys・idle・irqの差分から直近60秒を測り、65秒まで保持する。1分未満、最後のサンプルから5秒超、時刻やカウンターの逆行、CPU数の変化はCPU欄を送らない。5分後の報告でも5分全体を平均しない。
 
-loadAverage1mは `/proc/loadavg` の1分値（読取失敗時はsysinfo）、logicalCpuCountはCPU affinityとcgroupの上限で制限されたCPU数。freeMemoryMBは固定Node/libuvと同じMemAvailable優先、未取得または0ならsysinfoのfreeramを使う。freeDiskMBはruntimeDirの利用可能ブロック数×ブロックサイズ。それぞれ1024² bytesで割る。読取失敗を0に置き換えず、予約ブロックは含めない。GPUは `nvidia-smi` が利用できる場合は先頭GPU、そうでなければ読み取り可能なAMD DRMの先頭GPUから使用率と専用VRAMの空き（MiB）を取得する。AMDでは `gpu_busy_percent` と `mem_info_vram_total`・`mem_info_vram_used` を使用する。対応しない項目や取得失敗は省略し、共有メモリーを空きVRAMとして扱わない。GPU取得の待機は最大100ミリ秒で、遅延中も他の負荷を送る。
+loadAverage1mは `/proc/loadavg` の1分値（読取失敗時はsysinfo）、logicalCpuCountはCPU affinityとcgroupの上限で制限されたCPU数。freeMemoryMBは固定Node/libuvと同じMemAvailable優先、未取得または0ならsysinfoのfreeramを使う。freeDiskMBはruntimeDirの利用可能ブロック数×ブロックサイズ。それぞれ1024² bytesで割る。読取失敗を0に置き換えず、予約ブロックは含めない。GPUは `nvidia-smi` が利用できる場合は先頭GPU、そうでなければ読み取り可能なAMD DRMの先頭GPUから使用率と専用VRAMの空き（MiB）を取得する。AMDでは `gpu_busy_percent` と `mem_info_vram_total`・`mem_info_vram_used` を使用する。NVIDIA・AMDを取得できない場合、Intel i915の `gt0/rc6_residency_ms` の差分から使用率を求める。初回は使用率を省略し、空きVRAMは送らない。対応しない項目や取得失敗は省略し、共有メモリーを空きVRAMとして扱わない。GPU取得の待機は最大100ミリ秒で、遅延中も他の負荷を送る。
 
 明示的な実装CLIのプラン利用上限だけを保留へ記録する。正常回答の本文や一時的な429をプラン上限と扱わない。CLIの再開時刻が未来7日以内なら採用し、確かめられなければ30分後を見込みとして残す。ジョブを自動再試行したり、上限を理由に実行先を自動変更したりしない。レビュー側の上限だけで新規実装を止めない。
 

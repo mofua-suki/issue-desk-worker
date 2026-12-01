@@ -119,10 +119,11 @@ func stoppedBeforeStartMayResume(d Descriptor, r *journal.Record) bool {
 func seedContinuationEvidence(d Descriptor, r *journal.Record) {
 	seedPreviousResults(r, d)
 	var delivered struct {
-		Test json.RawMessage `json:"fixedTest"`
+		Test       json.RawMessage `json:"fixedTest"`
+		Diagnostic json.RawMessage `json:"fixedTestDiagnostic"`
 	}
 	if !hasJSON(r.Test) && json.Unmarshal(d.Result, &delivered) == nil && usableCarried(delivered.Test) {
-		r.Test = delivered.Test
+		r.Test = withCarriedDiagnostic(delivered.Test, delivered.Diagnostic)
 	}
 	if !retryBaseApplied(d, r) {
 		r.ReviewHolds = max(r.ReviewHolds, field[int](d.View, "reviewHolds"))
@@ -340,9 +341,12 @@ func (o *continuationOpen) failed(cause string, err error) (bool, *intake.State,
 // the descriptor head and the source jobs.
 func (o *continuationOpen) openWorkspace() (bool, *intake.State, error) {
 	e, ctx, d, r := o.e, o.ctx, o.d, o.r
-	workspace, err := gitwork.Open(ctx, e.gitConfig(), d.Repo, o.base, r.Branch, d.ID)
+	workspace, err, boundaryErr := o.open(e.gitConfig())
+	if boundaryErr != nil {
+		return true, nil, boundaryErr
+	}
 	if err != nil {
-		return o.failed("workspace_unavailable", err)
+		return true, nil, workspaceOpenError{err}
 	}
 	o.workspace = workspace
 	r.Tree = workspace.Tree
@@ -367,9 +371,12 @@ func (o *continuationOpen) openWorkspace() (bool, *intake.State, error) {
 	}
 	// A followed source may introduce files forbidden by Open's tree checks.
 	if followed {
-		o.workspace, err = gitwork.Open(ctx, workspace.Config, d.Repo, o.base, r.Branch, d.ID)
+		o.workspace, err, boundaryErr = o.open(workspace.Config)
+		if boundaryErr != nil {
+			return true, nil, boundaryErr
+		}
 		if err != nil {
-			return o.hold("workspace_unavailable")
+			return true, nil, workspaceOpenError{err}
 		}
 	}
 	return false, nil, nil
@@ -391,7 +398,7 @@ func (o *continuationOpen) holdTargetDirty() (bool, *intake.State, error) {
 // followTarget fast-forwards a target branch that is behind its remote, after
 // invalidating the results of the old tree. A diverged branch is held.
 func (o *continuationOpen) followTarget() (bool, *intake.State, error) {
-	e, ctx, d, r := o.e, o.ctx, o.d, o.r
+	e, ctx, r := o.e, o.ctx, o.r
 	o.diag = continuationDiagnostic{source: "remote"}
 	err := checkTargetBranch(ctx, o.workspace, r.PR != 0 || r.PRCreationAttempted)
 	if err == nil {
@@ -463,9 +470,13 @@ func (o *continuationOpen) followTarget() (bool, *intake.State, error) {
 		}
 		return o.failed("target_follow_unavailable", err)
 	}
-	o.workspace, err = gitwork.Open(ctx, o.workspace.Config, d.Repo, o.base, r.Branch, d.ID)
+	var boundaryErr error
+	o.workspace, err, boundaryErr = o.open(o.workspace.Config)
+	if boundaryErr != nil {
+		return true, nil, boundaryErr
+	}
 	if err != nil {
-		return o.failed("workspace_unavailable", err)
+		return true, nil, workspaceOpenError{err}
 	}
 	if err := checkTargetBranch(ctx, o.workspace, true); err != nil {
 		if o.required {
@@ -534,4 +545,21 @@ func continuationExplanation(cause string) (string, string) {
 	default:
 		return "照合に必要な情報または操作を確認できません", "照合元と作業ツリーを確認できる状態にして再開してください"
 	}
+}
+
+// withCarriedDiagnostic は、上限に収めるために fixedTest から外した診断を fixedTestDiagnostic から戻す。
+func withCarriedDiagnostic(test, diagnostic json.RawMessage) json.RawMessage {
+	if !hasJSON(diagnostic) {
+		return test
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(test, &object) != nil || hasJSON(object["diagnostic"]) {
+		return test
+	}
+	object["diagnostic"] = diagnostic
+	restored, err := json.Marshal(object)
+	if err != nil {
+		return test
+	}
+	return restored
 }

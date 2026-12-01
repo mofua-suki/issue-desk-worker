@@ -11,7 +11,6 @@
     "findingSeverities",
     "findingSpecs",
     "followups",
-    "followupSpecs",
     "improvements",
     "postMergeChecks",
     "userJudgments",
@@ -105,33 +104,6 @@
         "type": "string"
       }
     },
-    "followupSpecs": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "group",
-          "problem",
-          "expected",
-          "test"
-        ],
-        "properties": {
-          "group": {
-            "type": "string"
-          },
-          "problem": {
-            "type": "string"
-          },
-          "expected": {
-            "type": "string"
-          },
-          "test": {
-            "type": "string"
-          }
-        }
-      }
-    },
     "improvements": {
       "type": "array",
       "description": "コードやテストで対応できる指摘など、今後の改善を書く。実装PCの作業ツリーでは実行できない確認だけが残る場合はpostMergeChecksに記す。",
@@ -185,7 +157,8 @@
             "type": "string",
             "enum": [
               "resolved",
-              "unresolved"
+              "unresolved",
+              "resolved_different_input"
             ]
           },
           "current": {

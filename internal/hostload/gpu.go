@@ -25,12 +25,19 @@ type gpuRequest struct {
 	result map[string]float64
 }
 
-func readGPU(ctx context.Context) ([]byte, error) {
-	raw, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=utilization.gpu,memory.free", "--format=csv,noheader,nounits").Output()
-	if err == nil && len(parseGPU(raw)) > 0 {
-		return raw, nil
+func newGPUReader() func(context.Context) ([]byte, error) {
+	intel := &intelGPUSampler{}
+	return func(ctx context.Context) ([]byte, error) {
+		raw, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=utilization.gpu,memory.free", "--format=csv,noheader,nounits").Output()
+		if err == nil && len(parseGPU(raw)) > 0 {
+			return raw, nil
+		}
+		raw, err = readDRMGPU("/sys/class/drm")
+		if err == nil {
+			return raw, nil
+		}
+		return intel.read("/sys/class/drm", time.Now())
 	}
-	return readDRMGPU("/sys/class/drm")
 }
 
 func (s *gpuSampler) measure() map[string]float64 {

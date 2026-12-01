@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"issue-desk-worker/internal/providers"
 	"os"
 	"path/filepath"
@@ -611,4 +612,77 @@ func TestOrdinaryStagesReuseUnchangedDiff(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 今のhead・基点で合格した固定テストがあれば、レビューの前に既定ブランチへ追従せずにレビューする。
+// 固定テストの間に既定ブランチが動いた分は、マージの番の中で追従して固定テストをやり直してからマージする。
+// レビューの前に追従すると、既定ブランチの更新が速いリポジトリで合格のたびに再テストが続くため。
+func TestReviewWithMatchingEvidenceDefersFollowToMergeTurn(t *testing.T) {
+	f := newPipeline(t, "approve")
+	source := filepath.Join(f.root, "source")
+	order := filepath.Join(f.root, "order")
+	// 1回目の固定テストの最中に既定ブランチを進める。
+	advance := fmt.Sprintf("if [ ! -f %[1]q.moved ]; then touch %[1]q.moved && echo 'new base' > %[2]q/upstream.txt && git -C %[2]q add upstream.txt && git -C %[2]q -c user.name=Fixture -c user.email=fixture@example.invalid commit -q -m 'new base' && git -C %[2]q push -q %[3]q main; fi", order, source, f.bare)
+	f.Executor.Config.Repositories[0].TestCommand = fixtureShellCommand(f, fmt.Sprintf("echo test >> %q && test -f feature.txt && %s", order, advance))
+	original := f.Executor.Call
+	f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+		if req.Review {
+			file, err := os.OpenFile(order, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = file.WriteString("review\n")
+			_ = file.Close()
+		}
+		return original(ctx, req)
+	}
+	state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+	if err != nil || state.Status != "merged" {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	saved, err := f.Executor.Store.Load(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.git(saved.Tree, "merge-base", "--is-ancestor", f.git(source, "rev-parse", "HEAD"), saved.Head)
+	steps, err := os.ReadFile(order)
+	if err != nil || !strings.HasPrefix(string(steps), "test\nreview\ntest\n") {
+		t.Fatalf("review must run before the merge-turn re-test: %q %v", steps, err)
+	}
+}
+
+// レビューの最中に同じPCの別の仕事が既定ブランチをミラーへ取り込んでも、差分が同じなら承認を捨てず、
+// 公開段で固定テストへ戻って新しい基点を取り込む。従来は「レビュー後に対象が変わりました」で止まり、
+// lease 切れまで約16分待っていた（共通番号6728・6737）。
+func TestReviewSurvivesBaseFetchedByAnotherJob(t *testing.T) {
+	f := newPipeline(t, "approve")
+	source := filepath.Join(f.root, "source")
+	mirror := filepath.Join(f.Executor.Config.RuntimeDir, "control", "repos", "owner__project.git")
+	reviews := 0
+	original := f.Executor.Call
+	f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+		if req.Review {
+			reviews++
+			if reviews == 1 {
+				if err := os.WriteFile(filepath.Join(source, "upstream.txt"), []byte("new base\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				f.git(source, "add", "upstream.txt")
+				f.git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "new base")
+				f.git(source, "push", "-q", f.bare, "main")
+				// 同じPCの別の仕事の取り込みと同じく、共有のミラーだけを更新する。
+				f.git(f.root, "--git-dir", mirror, "fetch", "-q", "--prune", "origin")
+			}
+		}
+		return original(ctx, req)
+	}
+	state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+	if err != nil || state.Status != "merged" {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	saved, err := f.Executor.Store.Load(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.git(saved.Tree, "merge-base", "--is-ancestor", f.git(source, "rev-parse", "HEAD"), saved.Head)
 }

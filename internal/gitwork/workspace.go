@@ -18,7 +18,10 @@ import (
 
 var lfsFilterPattern = regexp.MustCompile(`filter\s*=\s*lfs`)
 
-type Config struct{ Git, Root, BaseURL, TokenFile, Executable, User string }
+type Config struct {
+	Git, Root, BaseURL, TokenFile, Executable, User string
+	RedactStderr                                    func(string) string
+}
 type Workspace struct {
 	Config                              Config
 	Repo, Default, Branch, Mirror, Tree string
@@ -53,7 +56,8 @@ func (c Config) args(args ...string) []string {
 	return append(prefix, args...)
 }
 func (c Config) Run(ctx context.Context, dir string, args ...string) (process.Result, error) {
-	return process.Run(ctx, c.Git, append(c.args(), localExcludeArgs(dir, args...)...), process.Options{Dir: dir, Timeout: 5 * time.Minute, Env: map[string]string{"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}})
+	out, err := process.Run(ctx, c.Git, append(c.args(), localExcludeArgs(dir, args...)...), process.Options{Dir: dir, Timeout: 5 * time.Minute, Env: map[string]string{"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}})
+	return c.redactResult(out), err
 }
 
 // Checked runs git like Run and returns its trimmed output. A non-zero exit
@@ -105,7 +109,7 @@ const gitStderrTailLimit = 300
 // gitStderrTail keeps the end of git's stderr on one line, without credentials
 // in remote URLs.
 func gitStderrTail(stderr string) string {
-	text := strings.Join(strings.Fields(process.HideURLCredentials(stderr)), " ")
+	text := strings.Join(strings.Fields(process.HideURLCredentials(process.HideURLQuery(stderr))), " ")
 	if len(text) > gitStderrTailLimit {
 		text = "…" + strings.ToValidUTF8(text[len(text)-gitStderrTailLimit:], "")
 	}
@@ -256,8 +260,7 @@ func (w *Workspace) Fetch(ctx context.Context) error {
 	return w.fetch(ctx)
 }
 func (w *Workspace) fetch(ctx context.Context) error {
-	_, err := w.Config.checked(ctx, w.Config.Root, "--git-dir", w.Mirror, "fetch", "--prune", "origin")
-	return err
+	return fetchMirror(ctx, w.Config, w.Repo, w.Mirror)
 }
 func (w *Workspace) Head(ctx context.Context) (string, error) {
 	return w.Config.checked(ctx, w.Tree, "rev-parse", "HEAD")
@@ -494,6 +497,9 @@ func (w *Workspace) Pending(ctx context.Context) ([]string, error) {
 // ErrRetryBranchExists indicates that the retry branch is already published.
 var ErrRetryBranchExists = errors.New("再試行の枝が遠隔に既に存在します")
 
+// ErrLocalRetryBranchExists indicates an unpublished local retry branch.
+var ErrLocalRetryBranchExists = errors.New("再試行のローカル枝が既に存在します")
+
 // PrepareRetry removes only this job's registered tree before retrying.
 func PrepareRetry(ctx context.Context, c Config, repo string, id int64, branch string) error {
 	if !gitea.ValidRepo(repo) || id < 1 || !validBranch(branch) || !strings.HasPrefix(branch, "codex/") {
@@ -523,7 +529,7 @@ func PrepareRetry(ctx context.Context, c Config, repo string, id int64, branch s
 	} else if err != nil {
 		return err
 	}
-	if _, err := c.checked(ctx, c.Root, "--git-dir", mirror, "fetch", "--prune", "origin"); err != nil {
+	if err := fetchMirror(ctx, c, repo, mirror); err != nil {
 		return err
 	}
 	remoteExists := false
@@ -545,7 +551,7 @@ func PrepareRetry(ctx context.Context, c Config, repo string, id int64, branch s
 		}
 	}
 	if localExists && !remoteExists {
-		return errors.New("再試行の枝が既に存在します")
+		return ErrLocalRetryBranchExists
 	}
 	if _, err := os.Lstat(tree); errors.Is(err, os.ErrNotExist) {
 		_, err = c.checked(ctx, c.Root, "--git-dir", mirror, "worktree", "prune")

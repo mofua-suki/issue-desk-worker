@@ -11,10 +11,77 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestGradleTestCommandRerun(t *testing.T) {
+	e := &Executor{}
+	for _, tc := range []struct {
+		name     string
+		in, want []string
+	}{
+		{"gradle", []string{"gradle", "--no-daemon", "test"}, []string{"gradle", "--no-daemon", "cleanTest", "test"}},
+		{"path", []string{"/usr/bin/gradle", "test"}, []string{"/usr/bin/gradle", "cleanTest", "test"}},
+		{"already clean", []string{"gradle", "cleanTest", "test"}, []string{"gradle", "cleanTest", "test"}},
+		{"rerun", []string{"gradle", "--rerun-tasks", "test"}, []string{"gradle", "--rerun-tasks", "test"}},
+		{"exclude short", []string{"gradle", "-x", "test"}, []string{"gradle", "-x", "test"}},
+		{"exclude long", []string{"gradle", "--exclude-task", "test"}, []string{"gradle", "--exclude-task", "test"}},
+		{"excluded then selected", []string{"gradle", "-x", "test", "test"}, []string{"gradle", "-x", "test", "cleanTest", "test"}},
+		{"go", []string{"go", "test", "./..."}, []string{"go", "test", "./..."}},
+		{"flutter", []string{"flutter", "test"}, []string{"flutter", "test"}},
+		{"node", []string{"node", "test"}, []string{"node", "test"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := e.resolveTestCommand(tc.in)
+			if !reflect.DeepEqual(got, tc.want) || !reflect.DeepEqual(e.resolveTestCommand(got), tc.want) {
+				t.Fatalf("resolved %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGradleStaleResultsNotProven(t *testing.T) {
+	tree := t.TempDir()
+	path := filepath.Join(tree, "build", "test-results", "test", "TEST-sample.xml")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := filepath.Join(t.TempDir(), "git")
+	if err := os.WriteFile(git, []byte("#!/bin/sh\ncase \"$*\" in *rev-parse*) echo "+strings.Repeat("a", 40)+";; esac\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	node := filepath.Join(t.TempDir(), "node")
+	if err := os.WriteFile(node, []byte("#!/bin/sh\necho v24.0.0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{Config: Configuration{Git: git, Node: node}}
+	started := time.Unix(1700000000, 0)
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		want bool
+	}{{"stale", -time.Second, false}, {"rewritten", time.Second, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(`<testsuite tests="1" failures="0" errors="0"><testcase name="works"/></testsuite>`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			at := started.Add(tc.age)
+			if err := os.Chtimes(path, at, at); err != nil {
+				t.Fatal(err)
+			}
+			o, _ := e.testObservationContext(context.Background(), &journal.Record{Tree: tree, Base: strings.Repeat("b", 40)}, []string{"gradle", "--no-daemon", "test"}, process.Result{Code: 0, Out: "BUILD SUCCESSFUL"}, nil, started, started.Add(2*time.Second), "fixed-test")
+			proof, _ := o["passEvidence"].(testcause.Object)
+			record, _ := proof["record"].(testcause.Object)
+			files, _ := record["files"].(float64)
+			if (files >= 1) != tc.want || (o["complete"] == true) != tc.want {
+				t.Fatalf("observation: %#v", o)
+			}
+		})
+	}
+}
 
 func TestObservationVersionDoesNotExecuteTreeOutsideSandbox(t *testing.T) {
 	root := t.TempDir()

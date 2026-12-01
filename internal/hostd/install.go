@@ -177,7 +177,7 @@ func (r *Runtime) runInstall(ctx context.Context, s *UpdateState) error {
 		s.Status = "switch_failed"
 		return r.recoverInstall(context.WithoutCancel(ctx), s)
 	}
-	if !r.verifyDigest(ctx, s.Target) || !r.verifyRunningDigest(ctx, s.Target) || !r.waitReady(ctx, s) {
+	if ok, _ := r.verifyDigest(ctx, s.Target); !ok || !r.verifyRunningDigest(ctx, s.Target) || !r.waitReady(ctx, s) {
 		s.Status = "verify_failed"
 		return r.recoverInstall(context.WithoutCancel(ctx), s)
 	}

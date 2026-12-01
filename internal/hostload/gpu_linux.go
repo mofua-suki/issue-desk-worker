@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // readDRMGPU reads AMD's utilization and dedicated VRAM counters when exposed.
@@ -44,4 +45,56 @@ func readDRMGPU(root string) ([]byte, error) {
 		return []byte(fmt.Sprintf("%s, %s", utilization, free)), nil
 	}
 	return nil, errors.New("GPU counters unavailable")
+}
+
+// intelGPUSampler keeps one card's last valid RC6 counter and read time.
+type intelGPUSampler struct {
+	card  string
+	value uint64
+	at    time.Time
+}
+
+func (s *intelGPUSampler) read(root string, now time.Time) ([]byte, error) {
+	cards, err := filepath.Glob(filepath.Join(root, "card[0-9]*"))
+	if err != nil {
+		return nil, err
+	}
+	for _, card := range cards {
+		if _, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(card), "card")); err != nil {
+			continue
+		}
+		device := filepath.Join(card, "device")
+		vendor, err := os.ReadFile(filepath.Join(device, "vendor"))
+		if err != nil || strings.TrimSpace(string(vendor)) != "0x8086" {
+			continue
+		}
+		driver, err := os.Readlink(filepath.Join(device, "driver"))
+		if err != nil || filepath.Base(driver) != "i915" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(card, "gt", "gt0", "rc6_residency_ms"))
+		if err != nil {
+			continue
+		}
+		value, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+		if err != nil {
+			continue
+		}
+		previous, at, same := s.value, s.at, s.card == card
+		s.card, s.value, s.at = card, value, now
+		elapsed := now.Sub(at).Seconds() * 1000
+		if !same || at.IsZero() || value < previous || elapsed <= 0 {
+			return nil, errors.New("rc6 baseline unavailable")
+		}
+		percent := 100 * (1 - float64(value-previous)/elapsed)
+		if percent < 0 {
+			percent = 0
+		}
+		if percent > 100 {
+			percent = 100
+		}
+		return []byte(strconv.FormatFloat(percent, 'f', -1, 64) + ", N/A"), nil
+	}
+	s.card, s.at = "", time.Time{}
+	return nil, errors.New("intel GPU counters unavailable")
 }

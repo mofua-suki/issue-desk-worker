@@ -32,8 +32,11 @@ func incompleteEligible(e *Executor, d Descriptor, r *journal.Record, now time.T
 	}
 	var incomplete struct {
 		Remaining []string `json:"remaining"`
+		Blocked   *bool    `json:"blocked"`
 	}
-	if json.Unmarshal(result.Incomplete, &incomplete) != nil || joinItems(incomplete.Remaining) == "" {
+	// 実装AIが阻害（受入条件の矛盾・前提の欠落・判断待ち）と申告した残作業は、同じ指示で続けても
+	// 進まないので続行の1回を使わず、そのまま保留にする。未申告（null・旧形式）は従来どおり続行する。
+	if json.Unmarshal(result.Incomplete, &incomplete) != nil || joinItems(incomplete.Remaining) == "" || incomplete.Blocked != nil && *incomplete.Blocked {
 		return false
 	}
 	limit := e.Config.Assignments.ImplementationUsageLimit
@@ -55,6 +58,8 @@ func incompleteEligible(e *Executor, d Descriptor, r *journal.Record, now time.T
 
 // continueIncomplete saves the consumed slot before dispatch. A crash leaves the
 // original report and the consumed slot together, so replay cannot dispatch it.
+// The report is added only when prompt does not already carry it as
+// previousResult (a prompt built after the report was received, as on resume).
 func (e *Executor) continueIncomplete(ctx context.Context, d Descriptor, r *journal.Record, prompt string, now func() time.Time) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -89,7 +94,11 @@ func (e *Executor) continueIncomplete(ctx context.Context, d Descriptor, r *jour
 	if now().Before(r.IncompleteRun.StartedAt) || now().Sub(r.IncompleteRun.StartedAt) >= time.Duration(e.Config.JobTimeoutSeconds)*time.Second/2 {
 		return false, nil
 	}
-	answer, callErr := e.callAI(ctx, d, r, prompt+"\n前回の実装結果(データ): "+string(r.Result)+"\n残りの作業を実施して完了させてください。判断が必要な場合、選ぶ案が新たに必要とし依頼本文が指示していない、データ・ファイル・枝などを消して戻せない操作、権限・認証・資格情報の範囲を広げる変更、費用が上限を超える操作の3種だけは質問して利用者を待ちます。それ以外は目的と受入条件に最も合う案を自分で選び、選んだ案・ほかの案・理由を報告します。既存の保護・個別承認や実装回数・使用量上限は解除しません。", false, nil)
+	// encode gives the same compacted form implementationPrompt embeds.
+	if !strings.Contains(prompt, string(encode(r.Result))) {
+		prompt += "\n前回の実装結果(データ): " + string(r.Result)
+	}
+	answer, callErr := e.callAI(ctx, d, r, prompt+"\n残りの作業を実施して完了させてください。判断が必要な場合、選ぶ案が新たに必要とし依頼本文が指示していない、データ・ファイル・枝などを消して戻せない操作、権限・認証・資格情報の範囲を広げる変更、費用が上限を超える操作の3種だけは質問して利用者を待ちます。それ以外は目的と受入条件に最も合う案を自分で選び、選んだ案・ほかの案・理由を報告します。既存の保護・個別承認や実装回数・使用量上限は解除しません。", false, nil)
 	savedReport := callErr == nil && ctx.Err() == nil
 	if savedReport {
 		if err := e.receiveImplementationReport(r, answer.JSON, r.Stage); err != nil {
@@ -106,6 +115,21 @@ func (e *Executor) continueIncomplete(ctx context.Context, d Descriptor, r *jour
 		return true, fmt.Errorf("未完了作業の続行に失敗しました: %w", callErr)
 	}
 	return true, nil
+}
+
+// incompleteHoldView は、質問ではなく未完了で保留したときに view へ足す目印。保留理由は質問と同じ
+// question のため、未完了の保留か、続行を使ったか、実装AIが阻害と申告したかを集計で分けられるようにする。
+func incompleteHoldView(r *journal.Record, result Implementation) map[string]any {
+	if result.Status == "question" || len(result.Questions) > 0 || !hasJSON(result.Incomplete) {
+		return nil
+	}
+	var incomplete struct {
+		Blocked *bool `json:"blocked"`
+	}
+	_ = json.Unmarshal(result.Incomplete, &incomplete)
+	run := r.IncompleteRun
+	continued := run != nil && run.Generation == r.Generation && run.Run == r.ReviewReworkRuns && run.Attempted
+	return map[string]any{"incompleteHold": map[string]any{"continued": continued, "blocked": incomplete.Blocked}}
 }
 
 func incompleteHoldSummary(r *journal.Record, result Implementation) string {

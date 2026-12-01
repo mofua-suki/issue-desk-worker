@@ -64,7 +64,8 @@ func TestFixedTestStageTimings(t *testing.T) {
 		t.Fatalf("sandbox cleanup: entries=%v err=%v", entries, err)
 	}
 	steps := r.Timing.TestSteps
-	if len(steps) != 8 || steps[0].Status != "success" || steps[1].Status != "success" || steps[2].Status != "success" || steps[3].Status != "success" || steps[4].Status != "failed" || steps[7].Status != "success" || steps[7].Attempt != 2 {
+	// formatCommand は設定されていないので not_run として残る。
+	if len(steps) != 10 || steps[0].Status != "success" || steps[1].Status != "success" || steps[2].Status != "success" || steps[3].Status != "success" || steps[4].Status != "not_run" || steps[5].Status != "failed" || steps[9].Status != "success" || steps[9].Attempt != 2 {
 		t.Fatalf("steps: %+v", steps)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -73,8 +74,8 @@ func TestFixedTestStageTimings(t *testing.T) {
 		t.Fatal("cancelled test succeeded")
 	}
 	steps = r.Timing.TestSteps
-	if steps[8].Status != "interrupted" || steps[9].Status != "not_run" || steps[8].ElapsedMillis != nil {
-		t.Fatalf("cancel: %+v", steps[8:])
+	if steps[10].Status != "interrupted" || steps[11].Status != "not_run" || steps[10].ElapsedMillis != nil {
+		t.Fatalf("cancel: %+v", steps[10:])
 	}
 	// A failed sandbox start is a missing observation, not a measured zero.
 	e.Config.Codex = filepath.Join(dir, "missing")
@@ -82,8 +83,8 @@ func TestFixedTestStageTimings(t *testing.T) {
 		t.Fatal("missing executable succeeded")
 	}
 	steps = r.Timing.TestSteps
-	if steps[11].Status != "missing" || steps[11].ElapsedMillis != nil {
-		t.Fatalf("missing: %+v", steps[11:])
+	if steps[14].Status != "missing" || steps[14].ElapsedMillis != nil {
+		t.Fatalf("missing: %+v", steps[14:])
 	}
 }
 

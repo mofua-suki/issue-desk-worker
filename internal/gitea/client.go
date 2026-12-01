@@ -113,7 +113,9 @@ type Pull struct {
 	Merged         bool   `json:"merged"`
 	State          string `json:"state"`
 	MergeCommitSHA string `json:"merge_commit_sha"`
-	Head           struct {
+	// MergeBase is the merge base Gitea wrote with its last mergeability check.
+	MergeBase string `json:"merge_base"`
+	Head      struct {
 		Repo struct {
 			FullName string `json:"full_name"`
 		} `json:"repo"`

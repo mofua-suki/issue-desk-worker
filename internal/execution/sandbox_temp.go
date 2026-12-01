@@ -85,20 +85,28 @@ func containsPath(parent, child string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
-func sandboxOutOfSpace(out process.Result, err error) bool {
-	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
-		return true
+// sandboxOutOfSpace classifies a capacity failure of the sandbox temp as
+// "no_space" or "disk_quota", or returns "" for any other result.
+func sandboxOutOfSpace(out process.Result, err error) string {
+	if errors.Is(err, syscall.ENOSPC) {
+		return "no_space"
+	}
+	if errors.Is(err, syscall.EDQUOT) {
+		return "disk_quota"
 	}
 	if out.Interrupted || out.Code == 0 {
-		return false
+		return ""
 	}
 	// Child tools report errno through stderr, not through structured process exits.
 	// Only terminal diagnostics qualify; echoed stdout and prose mentions do not.
 	for _, line := range strings.Split(strings.ToLower(out.Err), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "no space left on device" || strings.HasSuffix(line, ": no space left on device") || line == "disk quota exceeded" || strings.HasSuffix(line, ": disk quota exceeded") {
-			return true
+		if line == "no space left on device" || strings.HasSuffix(line, ": no space left on device") {
+			return "no_space"
+		}
+		if line == "disk quota exceeded" || strings.HasSuffix(line, ": disk quota exceeded") {
+			return "disk_quota"
 		}
 	}
-	return false
+	return ""
 }

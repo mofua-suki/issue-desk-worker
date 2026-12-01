@@ -28,9 +28,12 @@ const workspaceCleanupTimeout = 5 * time.Second
 // records progress even when earlier worktrees repeatedly fail to be removed.
 // Cleanup is called serially in the scheduler's idle repository slots.
 type WorkspaceCleaner struct {
-	Executor    *Executor
-	next        int
-	nextRequest int
+	Executor       *Executor
+	next           int
+	nextRequest    int
+	nextBranchRepo int
+	branchCursor   string
+	keptBranches   map[string]bool
 	// kept are trees left on purpose (ErrWorkspaceDirty), logged once each.
 	kept map[string]bool
 }
@@ -133,6 +136,7 @@ func (c *WorkspaceCleaner) Cleanup(ctx context.Context, eligible []string) {
 		}
 	}
 	c.cleanupRequests(ctx, eligible, config)
+	c.cleanupBranches(ctx, eligible, config)
 }
 
 func pushConnectionFailed(err error) bool {

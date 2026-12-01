@@ -74,12 +74,17 @@ type TestResult struct {
 	environmentHold  *environmentHold
 	// accessDenied is true only when this run itself was refused access; a host hold alone does not set it.
 	accessDenied bool
-	Unavailable  bool           `json:"unavailable,omitempty"`
-	Passed       bool           `json:"passed"`
-	Command      []string       `json:"command"`
-	Detail       string         `json:"detail"`
-	ElapsedMS    int64          `json:"elapsedMs"`
-	Observation  map[string]any `json:"causeObservation,omitempty"`
+	// outputLimit is true when this run was stopped because its output exceeded the limit.
+	outputLimit bool
+	// staticFailure is true when only a build or static check failed and no test did.
+	staticFailure bool
+
+	Unavailable bool           `json:"unavailable,omitempty"`
+	Passed      bool           `json:"passed"`
+	Command     []string       `json:"command"`
+	Detail      string         `json:"detail"`
+	ElapsedMS   int64          `json:"elapsedMs"`
+	Observation map[string]any `json:"causeObservation,omitempty"`
 }
 
 func hasJSON(raw json.RawMessage) bool {

@@ -13,15 +13,13 @@ import (
 	"strings"
 )
 
-// Sources are the requester-supplied command contract (issue #78) and the
-// existing stop/instruction implementation. Unknown kinds intentionally have no ack.
+// commandKinds are the command kinds this Worker handles. Unknown kinds intentionally have no ack.
 var commandKinds = map[string]struct {
 	Repost bool
-	Source string
 }{
-	"stop":            {Source: "commands.go: existing lease-scoped stop contract"},
-	"instruction":     {Source: "commands.go/instructions.go: existing durable instruction contract"},
-	"repost_proposal": {Repost: true, Source: "issue #78: requester-supplied commands/ack contract"},
+	"stop":            {},
+	"instruction":     {},
+	"repost_proposal": {Repost: true},
 }
 var errRepostRefused = errors.New("repost_post_refused")
 

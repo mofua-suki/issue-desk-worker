@@ -35,7 +35,7 @@ func (e *Executor) openFinalPublication(ctx context.Context, d Descriptor, p fin
 	}
 	w, err := gitwork.Open(ctx, e.gitConfig(), d.Repo, base, d.Branch, d.ID)
 	if err != nil {
-		return hold("公開済み作業ツリーを取得できません")
+		return nil, nil, workspaceOpenError{err}
 	}
 	r.Tree = w.Tree
 	if r.Head != "" && r.Head != d.HeadSHA && !finalPublicationAncestor(ctx, w, r.Head, d.HeadSHA) {
@@ -71,7 +71,7 @@ func (e *Executor) openFinalPublication(ctx context.Context, d Descriptor, p fin
 		// Re-run Open's forbidden-file checks for the followed tree as well.
 		w, err = gitwork.Open(ctx, w.Config, d.Repo, base, d.Branch, d.ID)
 		if err != nil {
-			return hold("追従後の作業ツリーを取得できません")
+			return nil, nil, workspaceOpenError{err}
 		}
 		if cause := e.checkFinalApprovalPublication(ctx, d, p, w); cause != "" {
 			return hold("公開済み成果物を照合できません: " + cause)
@@ -196,11 +196,13 @@ func intakeImplementationReport(d Descriptor) json.RawMessage {
 
 func (e *Executor) seedFinalPublicationTest(ctx context.Context, d Descriptor, r *journal.Record) {
 	var delivered struct {
-		Test json.RawMessage `json:"fixedTest"`
+		Test       json.RawMessage `json:"fixedTest"`
+		Diagnostic json.RawMessage `json:"fixedTestDiagnostic"`
 	}
 	if json.Unmarshal(d.Result, &delivered) != nil || !usableCarried(delivered.Test) {
 		return
 	}
+	delivered.Test = withCarriedDiagnostic(delivered.Test, delivered.Diagnostic)
 	var carried TestResult
 	if json.Unmarshal(delivered.Test, &carried) == nil && carried.AppliedEdits != nil {
 		_, hash, err := editRequestHash(r.Result)

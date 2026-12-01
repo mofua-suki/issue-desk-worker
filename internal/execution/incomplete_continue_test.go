@@ -54,7 +54,7 @@ func incompleteFixture() json.RawMessage {
 	_ = json.Unmarshal(implementationFixture(), &v)
 	v["status"] = "failed"
 	v["summary"] = strings.Repeat("長", 2100)
-	v["incomplete"] = map[string]any{"reason": "未完了", "completed": []string{"調査"}, "remaining": []string{"実装"}}
+	v["incomplete"] = map[string]any{"reason": "未完了", "completed": []string{"調査"}, "remaining": []string{"実装"}, "blocked": false}
 	return encode(v)
 }
 
@@ -199,8 +199,23 @@ func TestIncompleteContinuationPipeline(t *testing.T) {
 				if tc.question && !strings.Contains(string(state.Result), "判断してください") {
 					t.Fatal("lost question")
 				}
-			} else if state.Status != "merged" || !f.merged {
-				t.Fatalf("did not pass test and review: %+v", state)
+				// 未完了の保留だけに目印を付け、続行を使ったこと・阻害の申告を残す。質問の保留には付けない。
+				var view struct {
+					IncompleteHold *struct {
+						Continued bool  `json:"continued"`
+						Blocked   *bool `json:"blocked"`
+					} `json:"incompleteHold"`
+				}
+				_ = json.Unmarshal(state.View, &view)
+				if tc.question != (view.IncompleteHold == nil) || tc.again && (!view.IncompleteHold.Continued || view.IncompleteHold.Blocked == nil || *view.IncompleteHold.Blocked) {
+					t.Fatalf("incompleteHold: %s", state.View)
+				}
+				// 質問の保留では、前回の目印を消すために null を送る。
+				if tc.question && !strings.Contains(string(state.View), `"incompleteHold":null`) {
+					t.Fatalf("incompleteHold must be cleared: %s", state.View)
+				}
+			} else if state.Status != "merged" || !f.merged || !strings.Contains(string(state.View), `"incompleteHold":null`) {
+				t.Fatalf("did not pass test and review or kept the incomplete mark: %+v", state)
 			}
 		})
 	}
@@ -392,6 +407,36 @@ func TestIncompleteQuestionDoesNotContinue(t *testing.T) {
 	}
 }
 
+// 実装AIが残作業を阻害（blocked=true）と申告したら、未完了の自動続行を使わずに保留する。
+// 同じ指示で続けても変更が出ない呼び出しに実装の使用量を使わないため。
+func TestIncompleteBlockedDoesNotContinue(t *testing.T) {
+	f := newPipeline(t, "approve")
+	tr := completionAPI(t, f)
+	base := f.Executor.Call
+	calls := 0
+	f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+		a, err := base(ctx, req)
+		if !req.Review {
+			calls++
+			var v map[string]any
+			_ = json.Unmarshal(incompleteFixture(), &v)
+			v["incomplete"] = map[string]any{"reason": "受入条件どうしが矛盾", "completed": []string{"調査"}, "remaining": []string{"実装"}, "blocked": true}
+			a.JSON = encode(v)
+			z := int64(1)
+			a.Usage.Input = &z
+			a.Usage.Output = &z
+		}
+		return a, err
+	}
+	state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+	if err != nil || state.Status != "held" || calls != 1 || len(tr.checks) != 0 || !strings.Contains(string(state.Result), "受入条件どうしが矛盾") {
+		t.Fatalf("unexpected result: %+v %v calls=%d", state, err, calls)
+	}
+	if !strings.Contains(string(state.View), `"incompleteHold":{"blocked":true,"continued":false}`) {
+		t.Fatalf("incompleteHold: %s", state.View)
+	}
+}
+
 func TestIncompleteLeaseLossBeforeContinuation(t *testing.T) {
 	f := newPipeline(t, "approve")
 	tr := completionAPI(t, f)
@@ -420,5 +465,45 @@ func TestIncompleteLeaseLossBeforeContinuation(t *testing.T) {
 	saved, _ := f.Executor.Store.Load(1)
 	if saved == nil || saved.IncompleteRun == nil || !saved.IncompleteRun.Attempted || f.merged {
 		t.Fatal("lease failure lost the slot or published")
+	}
+}
+
+// 続行の指示には未完了の報告を1回だけ入れる。報告を受けた後に作った指示（再開時）は
+// previousResultに報告が入っているので足さず、報告前に作った指示には足す。
+func TestIncompleteContinuationSendsReportOnce(t *testing.T) {
+	const marker = "続行で送る残作業の目印"
+	var v map[string]any
+	_ = json.Unmarshal(incompleteFixture(), &v)
+	v["incomplete"] = map[string]any{"reason": "未完了", "completed": []string{"調査"}, "remaining": []string{marker}, "blocked": false}
+	report := encode(v)
+	for _, tc := range []struct {
+		name           string
+		reportInPrompt bool
+	}{{"prompt built after the report", true}, {"prompt built before the report", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPipeline(t, "approve")
+			completionAPI(t, f)
+			var sent string
+			base := f.Executor.Call
+			f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+				sent = req.Prompt
+				return base(ctx, req)
+			}
+			now := time.Now()
+			r := &journal.Record{ID: 1, Epoch: 3, Runs: 1, Tree: t.TempDir(), PreviousResult: implementationFixture(), Stage: "implement_report", IncompleteRun: &journal.IncompleteRun{StartedAt: now}}
+			d := Descriptor{Descriptor: jobspec.Descriptor{ID: 1, Provider: "codex"}}
+			if tc.reportInPrompt {
+				r.Result = report
+			}
+			prompt := implementationPrompt(d, "題", "本文", r)
+			r.Result = report
+			called, err := f.Executor.continueIncomplete(context.Background(), d, r, prompt, func() time.Time { return now.Add(time.Second) })
+			if err != nil || !called {
+				t.Fatalf("called=%v err=%v", called, err)
+			}
+			if got := strings.Count(sent, marker); got != 1 {
+				t.Fatalf("report sent %d times", got)
+			}
+		})
 	}
 }

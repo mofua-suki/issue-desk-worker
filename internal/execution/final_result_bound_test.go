@@ -59,3 +59,33 @@ func TestBoundFinalResultKeepsImplementationWhenRetainedReviewOverflows(t *testi
 		t.Fatal("merged report over the limit must keep the journal and fail")
 	}
 }
+
+// 上限を超えるときは、実装報告を省く前に fixedTest.diagnostic の重複（fixedTestDiagnostic と同じ）を外す。
+// 引き継ぎでは fixedTestDiagnostic から戻す。受付リポジトリでは重複を残したまま実装報告を省いていた。
+func TestBoundFinalResultDropsDuplicateDiagnosticBeforeReports(t *testing.T) {
+	diagnostic := map[string]any{"source": "implementation", "reason": "passed", "excerpt": strings.Repeat("x", 9000)}
+	fixed := map[string]any{"passed": true, "detail": strings.Repeat("d", 4000), "diagnostic": diagnostic}
+	report := map[string]any{"summary": strings.Repeat("報", 3000)}
+	result := encode(map[string]any{"status": "merged", "summary": "完了", "implementationResult": report, "fixedTest": fixed, "fixedTestDiagnostic": diagnostic, "review": map[string]any{"decision": "approve", "notes": strings.Repeat("r", 9000)}})
+	state := intake.State{Status: "merged", Result: result}
+	if err := boundFinalResult(3, &state); err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(state.Result, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	var impl map[string]any
+	if json.Unmarshal(decoded["implementationResult"], &impl) != nil || impl["summary"] != report["summary"] {
+		t.Fatalf("implementation result omitted: %s", decoded["implementationResult"])
+	}
+	var tested map[string]any
+	if json.Unmarshal(decoded["fixedTest"], &tested) != nil || tested["diagnostic"] != nil || tested["detail"] != fixed["detail"] {
+		t.Fatalf("fixedTest: %s", decoded["fixedTest"])
+	}
+	restored := withCarriedDiagnostic(decoded["fixedTest"], decoded["fixedTestDiagnostic"])
+	var back TestResult
+	if err := json.Unmarshal(restored, &back); err != nil || back.Diagnostic == nil || back.Diagnostic.Excerpt != diagnostic["excerpt"] || !back.Passed {
+		t.Fatalf("restored: %s err=%v", restored, err)
+	}
+}

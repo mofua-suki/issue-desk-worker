@@ -11,7 +11,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-X main.revision=${ISSUE_DESK_REV
  && CGO_ENABLED=0 go build -trimpath -o /out/hostd ./cmd/hostd
 
 FROM node:26.13.1-bookworm-slim AS worker-base
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl xz-utils chromium-headless-shell \
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl xz-utils chromium-headless-shell bubblewrap=0.8.0-2+deb12u1 \
  && git config --system --add safe.directory /opt/flutter \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /app /state /data/codex /data/claude /data/agy/gemini /data/agy/config /opt/agent-tools \
@@ -20,6 +20,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
  && chown -R node:node /app /state /data /opt/agent-tools
 COPY --from=tools /usr/local/bin/node /usr/local/bin/node
 COPY --from=tools /opt/agent-tools /opt/agent-tools
+# Keep Debian's bwrap off PATH so Codex can use its bundled launcher.
+RUN chown root:root /opt/agent-tools /opt/agent-tools/lib /opt/agent-tools/lib/antigravity \
+ && chmod 0755 /opt/agent-tools /opt/agent-tools/lib /opt/agent-tools/lib/antigravity \
+ && install -o root -g root -m 0755 /usr/bin/bwrap /opt/agent-tools/lib/antigravity/bwrap \
+ && rm /usr/bin/bwrap
 COPY --from=tools /opt/jdk /opt/jdk
 COPY --from=tools /opt/gradle /opt/gradle
 COPY --from=tools --chown=node:node /opt/flutter /opt/flutter
@@ -36,7 +41,12 @@ ARG ISSUE_DESK_REVISION
 ENV ISSUE_DESK_REVISION=${ISSUE_DESK_REVISION}
 USER node
 WORKDIR /app
-RUN node /app/deploy/check-image-tools.mts --chromium
+RUN test ! -e /bin/bwrap && test ! -L /bin/bwrap \
+ && test ! -e /usr/bin/bwrap && test ! -L /usr/bin/bwrap \
+ && ! command -v bwrap \
+ && /opt/agent-tools/lib/antigravity/bwrap --version \
+ && /opt/agent-tools/lib/antigravity/antigravity --version \
+ && node /app/deploy/check-image-tools.mts --chromium
 ENTRYPOINT ["sh","/usr/local/bin/worker-entrypoint"]
 
 FROM worker-base AS flutter-check

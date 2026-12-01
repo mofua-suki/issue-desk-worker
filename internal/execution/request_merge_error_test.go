@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"issue-desk-worker/internal/gitea"
 )
@@ -287,5 +288,102 @@ func TestProtectedMergeNeedsDelegatedApproval(t *testing.T) {
 		if result["status"] != "refused" || f.merged {
 			t.Fatalf("%s: %v", name, result)
 		}
+	}
+}
+
+func TestManualMergeTransient(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		count  int
+		status string
+		posts  int
+	}{{"recovers", 1, "merged", 2}, {"bounded", 0, "failed", 60}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPipeline(t, "approve")
+			p := directMergeRequest(t, f, "134-aabbccdd")
+			head := f.head
+			f.MergeFailStatus, f.MergeFailCount = 405, tc.count
+			f.MergeFailBody = giteaRefusal(t, "Please try again later")
+			f.Executor.mergeRetryWait = func(context.Context, time.Duration) error { return nil }
+			if tc.count == 1 {
+				reads := 0
+				f.PullOverride = func(pull *gitea.Pull) {
+					if f.MergePosts == 1 {
+						reads++
+						if reads < 3 {
+							pull.Mergeable = false
+						}
+					}
+				}
+			}
+			result, err := f.Executor.mergeRequestedPull(context.Background(), p)
+			if err != nil || result["status"] != tc.status || f.MergePosts != tc.posts {
+				t.Fatalf("result=%v err=%v posts=%d", result, err, f.MergePosts)
+			}
+			if tc.status == "failed" && !strings.Contains(fmt.Sprint(result["message"]), "Please try again later") {
+				t.Fatalf("result=%v", result)
+			}
+			for _, got := range f.MergeHeads {
+				if got != head {
+					t.Fatalf("head=%s want=%s", got, head)
+				}
+			}
+		})
+	}
+}
+
+func TestManualMergeTransientSafety(t *testing.T) {
+	for _, name := range []string{"head", "closed", "base", "review", "turn", "cancel", "unreadable", "unreadable immediately"} {
+		t.Run(name, func(t *testing.T) {
+			f := newPipeline(t, "approve")
+			p := directMergeRequest(t, f, "135-aabbccdd")
+			f.MergeFailStatus = 405
+			f.MergeFailBody = giteaRefusal(t, "Please try again later")
+			if name == "unreadable immediately" {
+				f.PullFailAfterPost = 500
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f.Executor.mergeRetryWait = func(context.Context, time.Duration) error {
+				switch name {
+				case "head":
+					f.PullOverride = func(p *gitea.Pull) { p.Head.SHA = strings.Repeat("a", 40) }
+				case "closed":
+					f.PullOverride = func(p *gitea.Pull) { p.State = "closed" }
+				case "base":
+					source := filepath.Join(f.root, "source")
+					f.git(source, "checkout", "main")
+					f.git(source, "commit", "--allow-empty", "-m", "base moved")
+					f.git(source, "push", f.bare, "main")
+				case "review":
+					f.Reviews = []map[string]any{{"state": "REQUEST_CHANGES"}}
+				case "turn":
+					f.TurnRenewStatus = 409
+				case "cancel":
+					cancel()
+				case "unreadable":
+					f.PullFailAfterPost = 500
+				}
+				return nil
+			}
+			result, err := f.Executor.mergeRequestedPull(ctx, p)
+			if f.MergePosts != 1 {
+				t.Fatalf("result=%v err=%v posts=%d", result, err, f.MergePosts)
+			}
+			switch name {
+			case "head", "closed", "review":
+				if err != nil || result["status"] != "refused" {
+					t.Fatalf("result=%v err=%v", result, err)
+				}
+			case "base":
+				if err == nil || result != nil {
+					t.Fatalf("result=%v err=%v", result, err)
+				}
+			default:
+				if err == nil {
+					t.Fatalf("result=%v err=%v", result, err)
+				}
+			}
+		})
 	}
 }

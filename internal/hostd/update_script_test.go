@@ -139,18 +139,3 @@ else: raise SystemExit('unexpected docker')
 		t.Fatalf("pending retained: %v", err)
 	}
 }
-
-// Check the shipped compose file, including its default, rather than a fixture.
-func TestLinuxComposeClaudeKeyMount(t *testing.T) {
-	data, err := os.ReadFile("../../deploy/compose.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mount := "      - type: bind\n        source: ${CLAUDE_API_KEY_FILE:-/dev/null}\n        target: /state/private/claude-api-key\n        read_only: true\n        bind:\n          create_host_path: false\n"
-	if strings.Count(string(data), mount) != 1 {
-		t.Fatal("shipped single-file read-only mount is missing")
-	}
-	if strings.Contains(string(data), ":/state/private\n") {
-		t.Fatal("private directory mounted")
-	}
-}

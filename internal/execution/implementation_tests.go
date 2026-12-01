@@ -135,7 +135,7 @@ func (c *testCycle) acceptReport() (*intake.State, bool, error) {
 	var repaired Implementation
 	_ = json.Unmarshal(r.Result, &repaired)
 	if repaired.Status != "completed" || len(repaired.Questions) > 0 {
-		state, err := c.stop("held", "question", incompleteHoldSummary(r, repaired), nil)
+		state, err := c.stop("held", "question", incompleteHoldSummary(r, repaired), incompleteHoldView(r, repaired))
 		return state, true, err
 	}
 	return nil, false, nil
@@ -154,9 +154,10 @@ func (c *testCycle) run() (TestResult, error) {
 }
 
 // settle records the test and decides it. A failure that is neither
-// unavailable nor missing evidence is rerun once on the same tree before any
-// repair; a pass there is recorded as flaky. done is false only for a failure
-// that the AI should repair, returned as the test.
+// unavailable, missing evidence, over the output limit nor a build or static
+// check failure is rerun once on the same tree before any repair; a pass
+// there is recorded as flaky. done is false only for a failure that the AI
+// should repair, returned as the test.
 func (c *testCycle) settle(test TestResult) (TestResult, *intake.State, bool, error) {
 	e, d, r := c.e, c.d, c.r
 	firstFailure := ""
@@ -194,14 +195,17 @@ func (c *testCycle) settle(test TestResult) (TestResult, *intake.State, bool, er
 			state, err := c.stop("failed", "", fixedTestMessage("固定テストの証拠が欠測です: ", test.Detail, 2000, true), nil)
 			return test, state, true, err
 		}
-		if firstFailure != "" {
+		// 出力の上限超過とビルド・静的検査の失敗は同じ木で流し直しても同じ結果になるので、再実行せずに修復へ回す。
+		if firstFailure != "" || test.outputLimit || test.staticFailure {
 			return test, nil, false, nil
 		}
 		firstFailure = fixedTestFailureSummary(test)
+		recorded := fixedTestRecordCount(r)
 		var err error
 		if test, err = e.fixedTest(c.ctx, c.repository, r, c.prepare...); err != nil {
 			return test, nil, true, err
 		}
+		markFixedTestRerun(r, recorded, firstFailure)
 	}
 }
 
@@ -245,25 +249,49 @@ func fixedTestFailureSummary(test TestResult) string {
 	if test.Diagnostic != nil && test.Diagnostic.Reason == "timeout" {
 		return "時間切れ"
 	}
-	// Observations are maps in memory and []any after a journal round trip.
-	var failures []struct {
-		Test string `json:"test"`
+	if names := failedTestNames(test.Observation); len(names) > 0 {
+		return "失敗したテスト: " + strings.Join(names[:min(len(names), 10)], ", ")
 	}
-	if raw, err := json.Marshal(test.Observation["failures"]); err == nil && json.Unmarshal(raw, &failures) == nil {
-		parts := []string{}
-		for _, failure := range failures {
-			if failure.Test != "" && len(parts) < 10 {
-				parts = append(parts, failure.Test)
-			}
-		}
-		if len(parts) > 0 {
-			return "失敗したテスト: " + strings.Join(parts, ", ")
-		}
-	}
-	if detail := strings.TrimSpace(test.Detail); detail != "" {
-		return clip(detail, 300)
+	if summary := failureLinesSummary(test.Detail); summary != "" {
+		return clip(summary, 300)
 	}
 	return "不合格"
+}
+
+// failureLinesSummary は、失敗の抜粋から失敗の行（Dart の診断・権限エラー・テストの失敗の目印）を
+// 出現順に「; 」でつなぐ。`--- FAIL` の行があるときは、パッケージの FAIL 行を省いて記録の120文字に
+// テスト名を残す。目印が無ければ、省略記号と空行を除いた行を先頭からつなぐ（従来の先頭300文字と同じ）。
+// 抜粋の先頭は省略記号と前後の文脈の行で、そのまま使うと失敗を含まないため。
+func failureLinesSummary(detail string) string {
+	omission := strings.TrimSpace(excerptOmission)
+	var marked, content []string
+	seen := map[string]bool{}
+	goFailure := false
+	for _, line := range strings.Split(detail, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed == omission {
+			continue
+		}
+		content = append(content, trimmed)
+		lower := strings.ToLower(line)
+		diagnostic := dartDiagnostic.MatchString(line) || strings.Contains(lower, "eperm") || strings.Contains(lower, "eacces") || strings.Contains(lower, "permission denied")
+		if (diagnostic || failureMarkerLine(line)) && !seen[trimmed] {
+			seen[trimmed] = true
+			marked = append(marked, trimmed)
+			goFailure = goFailure || strings.HasPrefix(trimmed, "--- FAIL")
+		}
+	}
+	if len(marked) == 0 {
+		return strings.Join(content, "\n")
+	}
+	parts := marked[:0:0]
+	for _, line := range marked {
+		if goFailure && (line == "FAIL" || strings.HasPrefix(line, "FAIL\t") || strings.HasPrefix(line, "FAIL ")) {
+			continue
+		}
+		parts = append(parts, line)
+	}
+	return strings.Join(parts, "; ")
 }
 
 func flakyFailureDetail(first, detail string) string {
@@ -274,4 +302,21 @@ func flakyFailureDetail(first, detail string) string {
 		rest = rest[len(rest)-max(room, 0):]
 	}
 	return clip(string(note)+string(rest), 4000)
+}
+
+func fixedTestRecordCount(r *journal.Record) int {
+	if r.Timing == nil {
+		return -1
+	}
+	return len(r.Timing.FixedTests)
+}
+
+// markFixedTestRerun は、同じ木での再実行の記録に再実行の印と1回目の失敗の要点を付ける。
+// 再実行で合格すると r.Test の注記は後の固定テストで上書きされ、不安定な失敗を数えられなかったため。
+func markFixedTestRerun(r *journal.Record, before int, firstFailure string) {
+	if r.Timing == nil || before < 0 || len(r.Timing.FixedTests) != before+1 {
+		return
+	}
+	entry := &r.Timing.FixedTests[before]
+	entry.Rerun, entry.FirstFailure = true, clip(firstFailure, 120)
 }

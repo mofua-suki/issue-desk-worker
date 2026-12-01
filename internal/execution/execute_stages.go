@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -231,6 +232,12 @@ func (x *executionRun) followDefaultBranch() stageOutcome {
 	dirty := !workspace.Clean(x.ctx)
 	if dirty {
 		if err := e.validatePending(x.ctx, workspace); err != nil {
+			var secret *pendingCredentialError
+			if (r.Stage == "implement" || r.Stage == "implement_report") && errors.As(err, &secret) {
+				x.issue.Body += fmt.Sprintf("\n引き継いだ未コミット変更に資格情報の検査が当たりました。ファイル %q（種類: %s）を修正してください。値を指示や報告に含めないでください。", secret.path, secret.kind)
+				r.Stage = "implement"
+				return proceed()
+			}
 			return stop(e.finish(r, "failed", "", err.Error(), nil))
 		}
 		if err := workspace.Stage(x.ctx); err != nil {
@@ -239,6 +246,12 @@ func (x *executionRun) followDefaultBranch() stageOutcome {
 		if _, err := workspace.Commit(x.ctx, x.issue.Title); err != nil {
 			return fail(err)
 		}
+	}
+	if r.Stage == "review" && !dirty && x.reviewTreeTested() {
+		// 合格済みの固定テストが今のheadと基点に一致するなら、レビューの前に既定ブランチへ追従しない。
+		// 追従すると固定テストからやり直しになり、既定ブランチの更新が速いリポジトリでは合格のたびに
+		// 再追従・再テストが続く。マージの番の中（prepareMerge）で基点の更新を追従し、再テストする。
+		return proceed()
 	}
 	changed, followErr := workspace.Follow(x.ctx)
 	if followErr != nil {
@@ -281,6 +294,20 @@ func (x *executionRun) followDefaultBranch() stageOutcome {
 	}
 	r.Head, r.Base = head, base
 	return proceed()
+}
+
+// reviewTreeTested は、作業ツリーのhead・基点が記録と同じで、その版の固定テストの合格証拠があるかを返す。
+func (x *executionRun) reviewTreeTested() bool {
+	r := x.r
+	if r.Head == "" || !hasJSON(r.Test) {
+		return false
+	}
+	head, base, err := x.workspace.RevisionState(x.ctx)
+	if err != nil || head != r.Head || base != r.Base {
+		return false
+	}
+	var test TestResult
+	return json.Unmarshal(r.Test, &test) == nil && test.Passed && testEvidenceReason(test, head, base) == ""
 }
 
 // applyCarriedHeldReview applies a held review carried from another PC before

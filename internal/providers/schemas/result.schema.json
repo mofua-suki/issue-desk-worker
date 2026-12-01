@@ -37,7 +37,8 @@
       "required": [
         "reason",
         "completed",
-        "remaining"
+        "remaining",
+        "blocked"
       ],
       "properties": {
         "reason": {
@@ -63,6 +64,13 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "blocked": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "残作業が作業ツリー内の作業を続けても終わらない阻害（受入条件どうしの矛盾、前提の成果物・契約・資料の欠落、別担当や利用者の判断待ちなど）で止まったときtrue。同じ方針で続ければ自分で終えられるならfalse。判断できなければnull。"
         }
       }
     },
@@ -326,7 +334,8 @@
           ]
         },
         "detail": {
-          "type": "string"
+          "type": "string",
+          "description": "再発防止の具体的な方法。kind=none なら防げない理由を書く。直し・調査・2回目以降の実装では、空や「なし」「無し」「特になし」「該当なし」「N/A」「none」「-」だけの値は不合格で、報告の補完（実装回数1回）になる。"
         }
       }
     },
@@ -351,7 +360,8 @@
             "type": "boolean"
           }
         }
-      }
+      },
+      "description": "completedでは1件以上。判断に使った前提と、その根拠（ファイル:行・コマンドの結果）を書く。空や「なし」「無し」「特になし」「該当なし」「N/A」「none」「-」だけの値は不合格で、報告の補完（実装回数1回）になる。"
     },
     "similar": {
       "type": "object",
@@ -364,7 +374,8 @@
       ],
       "properties": {
         "searched": {
-          "type": "string"
+          "type": "string",
+          "description": "調べた語・コマンド・範囲。直し・調査・2回目以降の実装では、空や「なし」「無し」「特になし」「該当なし」「N/A」「none」「-」だけの値は不合格で、報告の補完（実装回数1回）になる。"
         },
         "found": {
           "type": "array",
@@ -373,10 +384,12 @@
           }
         },
         "handled": {
-          "type": "string"
+          "type": "string",
+          "description": "直した箇所、または直さなかった理由。直し・調査・2回目以降の実装では、空や「なし」「無し」「特になし」「該当なし」「N/A」「none」「-」だけの値は不合格で、報告の補完（実装回数1回）になる。"
         },
         "guard": {
-          "type": "string"
+          "type": "string",
+          "description": "全体で止める検査（テスト・lint）にしたか、しない理由。直し・調査・2回目以降の実装では、空や「なし」「無し」「特になし」「該当なし」「N/A」「none」「-」だけの値は不合格で、報告の補完（実装回数1回）になる。"
         }
       }
     },

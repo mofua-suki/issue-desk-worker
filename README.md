@@ -1,12 +1,5 @@
 # issue-desk-worker
 
-> **このリポジトリについて**
-> 個人で設計・運用している「AIに開発を任せる仕組み」issue-desk の実行側です。各PCに常駐し、受付 [issue-desk-intake](https://github.com/mofua-suki/issue-desk-intake) から仕事を受け取って、AI（Codex / Claude）による実装・固定テスト・別の実行先による独立レビュー・PR公開・マージまでを進め、結果と使用量を報告します。lease による仕事の所有確認、中断・再開、同時実行枠の制御を備えています。
->
-> - 構成: Go（標準ライブラリ中心）、Docker
-> - 公開用に整理した版です。開発履歴は1コミットにまとめています。
-
-
 各実行PCで動くWorkerのGo実装です。受付のServer・ブラウザ画面・DB操作は含みません。
 
 ## 構成
@@ -43,9 +36,11 @@ make build REVISION="$(git rev-parse HEAD)"
 ./bin/worker check --config /絶対パス/config.local.json
 ```
 
-`REVISION` の既定値は `development` です。`make check` は gofmt の整形確認、deadcode v0.52.0・staticcheck v0.8.2、`-race` 付きの `go test ./...` と `go vet ./...` を実行します（`-race` はcgoとCコンパイラーを要します）。
+`REVISION` の既定値は `development` です。固定検証は `sh scripts/verify.sh` です。gofmt（作業ツリー直下の `.tmp/` は対象外）・deadcode・staticcheck・`go vet ./...` の後、引数が無ければ `internal/execution` をテスト名で `VERIFY_EXECUTION_SHARDS`（未設定または空文字の場合は4）組に分けて別プロセスで同時に流し、ほかのパッケージも同時に流します（各パッケージの期限12分）。組数には実行シェルで扱える正の整数（1以上）を指定します。有効な組数は指定値とテスト名の件数+1の小さい方です。指定値が件数を超える場合はテスト名の列挙順に出力し、空の組は実行しません。無効な値を指定すると、テスト名を取得する前に検証がエラー終了します。引数があるときは `go test -timeout=12m <引数> ./...` を1回流し、組には分けません。`make check` は `VERIFY_TEST_FLAGS=-race sh scripts/verify.sh` で、組に分けたまま各 `go test` に `-race` を付けます（`-race` はcgoとCコンパイラーを要します）。`internal/execution` を1プロセスで `-race` 付きで流すと、期限12分を超えるためです。
 
-`check`は受付の設定APIを読み、PC別設定を取り出したうえで、Gitea監視アカウントとその権限、実行状態フォルダー、Codex/Claudeの契約認証、実際のsandboxによる資格情報・状態の隔離を検査します。heartbeatや仕事の取得は行わず、journalロックも取りません。全検査に合格すると設定の版と`executionReady: true`を表示し、トークンは表示しません。
+接続設定と同じディレクトリの `providers.json` に `codex`・`claude`・`antigravity` から重複なく1〜3件のJSON配列を保存すると、`check` と `run` は選択したCLIの版と認証を検査します。ファイルがない場合は従来のCodexと設定済みClaudeを検査します。不正なファイルや選択したCLIが未登録の場合は起動しません。`worker version --capabilities` は対応する保存形式の版をJSONで返します。
+
+`check`は受付の設定APIを読み、PC別設定を取り出したうえで、Gitea監視アカウントとその権限、実行状態フォルダー、選択したCLIの認証、実際のsandboxによる資格情報・状態の隔離を検査します。heartbeatや仕事の取得は行わず、journalロックも取りません。全検査に合格すると設定の版と`executionReady: true`を表示し、トークンは表示しません。
 
 ## 常駐処理
 
@@ -53,7 +48,7 @@ make build REVISION="$(git rev-parse HEAD)"
 ./bin/worker run --config /絶対パス/config.local.json
 ```
 
-受付から設定を読み、Codexの契約認証・必要なCLI・資格情報と状態領域の隔離を検査してから仕事を取得します。AI実装、固定テスト、独立レビュー、PR公開、マージの番、fast-forwardマージ、使用量と結果報告を管理します。独立レビューは通常は実装と反対の実行先を使いますが、実行先の一時無効により実装と同じ実行先になることがあります。停止・追加指示を受付APIから受け取り、実行中の子プロセスを中断します。
+受付から設定を読み、選択したCLIの認証・版と、Codex CLIを用いた資格情報と状態領域の隔離を検査してから仕事を取得します。AI実装、固定テスト、独立レビュー、PR公開、マージの番、fast-forwardマージ、使用量と結果報告を管理します。独立レビューは通常は実装と反対の実行先を使いますが、実行先の一時無効により実装と同じ実行先になることがあります。停止・追加指示を受付APIから受け取り、実行中の子プロセスを中断します。
 
 受付が配った仕事のleaseを更新し、公開前に所有権とマージの番を照合します。手動マージとブランチ指定のPR作成は、実装枠が埋まっていても処理できます。
 

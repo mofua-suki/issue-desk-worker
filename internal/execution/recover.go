@@ -39,7 +39,8 @@ func (e *Executor) Recover(ctx context.Context) error {
 		if final && r.FinalReportEpoch > 0 {
 			epoch = r.FinalReportEpoch
 		}
-		if epoch < 1 || r.FinalReported {
+		// lease を失った epoch の報告は、同じ epoch で送り直しても受付が受け付けない。
+		if epoch < 1 || r.FinalReported || r.ReportRefusedEpoch == epoch {
 			continue
 		}
 		var state intake.State
@@ -69,10 +70,17 @@ func (e *Executor) Recover(ctx context.Context) error {
 			if !errors.As(err, &refusal) || !recoverableRefusal(refusal) {
 				return err
 			}
-			// The record stays unreported and is sent again at the next start.
-			if !refusal.LeaseLost() {
-				fmt.Fprintf(os.Stderr, "仕事%dの未送信の報告を受付が拒否しました: %v\n", r.ID, err)
+			if refusal.LeaseLost() {
+				// The epoch is no longer current and never becomes current again. Keep the
+				// record (a later lease of this job reuses it) but stop resending this epoch.
+				r.ReportRefusedEpoch = epoch
+				if err := e.Store.Save(r); err != nil {
+					return err
+				}
+				continue
 			}
+			// The record stays unreported and is sent again at the next start.
+			fmt.Fprintf(os.Stderr, "仕事%dの未送信の報告を受付が拒否しました: %v\n", r.ID, err)
 		}
 	}
 	return nil

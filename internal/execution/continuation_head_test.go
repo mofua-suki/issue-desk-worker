@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -48,14 +49,23 @@ func continuationCommit(t *testing.T, f *pipelineFixture, tree, name, text strin
 	return f.git(tree, "rev-parse", "HEAD")
 }
 
+// writeFixtureGit writes an executable Git wrapper from a child shell, never through a
+// writable descriptor of this process: a parallel test forking while that descriptor is
+// open makes the exec of the script fail with ETXTBSY (golang/go#22315), which surfaces
+// as an unrelated hold such as workspace_unavailable.
+func writeFixtureGit(t *testing.T, script, body string) {
+	t.Helper()
+	if out, err := exec.Command("/bin/sh", "-c", `printf '%s' "$1" > "$2" && chmod 700 "$2"`, "sh", body, script).CombinedOutput(); err != nil {
+		t.Fatalf("write fixture git: %v: %s", err, out)
+	}
+}
+
 // This wraps only isolated fixture Git. Unexamined stderr must never enter a hold.
 func continuationGitFailure(t *testing.T, f *pipelineFixture, pattern string) {
 	t.Helper()
 	script := filepath.Join(f.root, "continuation-git")
 	body := "#!/bin/sh\ncase \" $* \" in\n  *'" + pattern + "'*) echo 'untrusted-git-output' >&2; exit 128;;\nesac\nexec /usr/bin/git \"$@\"\n"
-	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFixtureGit(t, script, body)
 	f.Executor.Config.Git = script
 }
 
@@ -330,7 +340,6 @@ func TestContinuationHeadRejectsMissingOldAndUnverifiableTrees(t *testing.T) {
 		{"HEAD failed", " rev-parse HEAD ", "head_unavailable"},
 		{"comparison failed", " merge-base --is-ancestor ", "comparison_unavailable"},
 		{"target comparison failed", " show-ref --verify --quiet ", "target_comparison_unavailable"},
-		{"open fetch failed", " fetch --prune origin ", "workspace_unavailable"},
 		{"invalid SHA", "", "invalid_sha"},
 		{"blob SHA", "", "not_commit"},
 	} {
@@ -896,9 +905,7 @@ func resumeStatusInjection(t *testing.T, f *pipelineFixture, mode string) {
 		action = "if [ \"$n\" = 1 ]; then echo untrusted-git-output >&2; exit 128; fi"
 	}
 	body := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in\n *' status --porcelain -z --untracked-files=all '*)\n n=0; [ ! -f '%s' ] || n=$(cat '%s'); n=$((n+1)); echo $n > '%s' || exit 1\n %s;;\nesac\nexec /usr/bin/git \"$@\"\n", counter, counter, counter, action)
-	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFixtureGit(t, script, body)
 	f.Executor.Config.Git = script
 }
 
@@ -1062,12 +1069,10 @@ func resumeUncommittedFollowOrder(t *testing.T) {
 	snapshot := filepath.Join(f.root, "before-merge.json")
 	script := filepath.Join(f.root, "observe-follow")
 	body := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in\n *' merge --ff-only refs/remotes/origin/'*)\n  [ -f '%s' ] || exit 90\n  cp '%s' '%s' || exit 91\n  /usr/bin/git \"$@\" || exit $?\n  printf '[submodule]\\n' > .gitmodules\n  exit 0;;\nesac\nexec /usr/bin/git \"$@\"\n", fenceMarker, filepath.Join(f.Executor.Store.Root, "state", "job-1.json"), snapshot)
-	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeFixtureGit(t, script, body)
 	f.Executor.Config.Git = script
 	state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return os.WriteFile(fenceMarker, []byte("owned"), 0600) })
-	if err != nil || state.Status != "held" || !strings.Contains(string(state.View), "workspace_unavailable") || f.git(w.Tree, "rev-parse", "HEAD") != remote || len(f.Calls) != 0 {
+	if err == nil || state.Status == "held" || f.git(w.Tree, "rev-parse", "HEAD") != remote || len(f.Calls) != 0 {
 		t.Fatalf("state=%+v calls=%v err=%v", state, f.Calls, err)
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {

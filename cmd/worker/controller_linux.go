@@ -18,7 +18,11 @@ import (
 	"time"
 )
 
-func runController(ctx context.Context, api *intake.Client, host string) (startupErr error) {
+func runController(ctx context.Context, api *intake.Client, host string, selections ...[]string) (startupErr error) {
+	return runControllerWithWebhookListen(ctx, api, host, (*webhook.Receiver).Listen, selections...)
+}
+
+func runControllerWithWebhookListen(ctx context.Context, api *intake.Client, host string, listen func(*webhook.Receiver, webhook.Configuration) error, selections ...[]string) (startupErr error) {
 	report := &readiness.Report{At: time.Now()}
 	stage := "server"
 	capacity := 1
@@ -37,6 +41,9 @@ func runController(ctx context.Context, api *intake.Client, host string) (startu
 	configuration, err := execution.DecodeConfig(snapshot, host)
 	if err != nil {
 		return err
+	}
+	if len(selections) > 0 {
+		configuration.SelectedProviders = selections[0]
 	}
 	report.SettingsVersion = snapshot.SettingsVersion
 	report.Record("config", true)
@@ -90,7 +97,7 @@ func runController(ctx context.Context, api *intake.Client, host string) (startu
 	if err != nil {
 		return err
 	}
-	if err := receiver.Listen(*configuration.Webhook); err != nil {
+	if err := listen(receiver, *configuration.Webhook); err != nil {
 		return err
 	}
 	report.Record("webhook", true)
