@@ -43,7 +43,7 @@ func antigravityResult(root map[string]json.RawMessage) json.RawMessage {
 		if status != "completed" && status != "question" && status != "failed" {
 			return nil
 		}
-		keys := []string{"status", "incomplete", "prerequisiteMissing", "summary", "questions", "unverified", "unverifiedKinds", "tests", "followupIssues", "acceptanceTransfers", "selfCheck", "prevention", "assumptions", "similar"}
+		keys := []string{"status", "incomplete", "prerequisiteMissing", "summary", "questions", "unverified", "unverifiedKinds", "tests", "followupIssues", "acceptanceTransfers", "selfCheck", "prevention", "assumptions", "similar", "deleteFiles", "addDependencies", "scopeExtensions"}
 		out := map[string]json.RawMessage{}
 		for _, key := range keys {
 			if value, ok := obj[key]; ok {

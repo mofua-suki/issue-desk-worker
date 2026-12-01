@@ -62,6 +62,22 @@ func CleanupWorkspace(ctx context.Context, c Config, repo string, id int64, tree
 	return cleanupTree(ctx, c, repo, tree, func() (bool, error) { return CleanupWorkspaceExists(c, repo, id, tree) }, recheck)
 }
 
+func CleanupRecoveryWorkspace(ctx context.Context, c Config, repo string, id int64, generation int, epoch int64, tree string, recheck func() (bool, error)) error {
+	present := func() (bool, error) {
+		if !filepath.IsAbs(c.Root) || !gitea.ValidRepo(repo) || id < 1 || generation < 0 || epoch < 1 || tree != RecoveryTree(c, repo, id, generation, epoch) {
+			return false, errors.New("復旧先の片付け対象が一致しません")
+		}
+		if err := cleanupDirectory(tree); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	}
+	return cleanupTree(ctx, c, repo, tree, present, preserveIgnored(ctx, c, tree, recheck))
+}
+
 // RequestTrees lists the trees a request left in the shipped layout: the
 // request's own tree (request-<id>, full test and patch PR creation) and its
 // merge trees (request-<id>-merge-*, manual merge).

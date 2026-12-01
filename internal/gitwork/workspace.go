@@ -21,6 +21,7 @@ var lfsFilterPattern = regexp.MustCompile(`filter\s*=\s*lfs`)
 type Config struct {
 	Git, Root, BaseURL, TokenFile, Executable, User string
 	RedactStderr                                    func(string) string
+	ReadOnlyStatus                                  bool
 }
 type Workspace struct {
 	Config                              Config
@@ -226,22 +227,30 @@ func open(ctx context.Context, c Config, repo, base, branch, treeID string, deta
 	} else {
 		return nil, err
 	}
+	if err := validateWorkspaceFiles(ctx, w); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func validateWorkspaceFiles(ctx context.Context, w *Workspace) error {
+	c := w.Config
 	if _, err := os.Lstat(filepath.Join(w.Tree, ".gitmodules")); err == nil {
-		return nil, errors.New("submoduleを含むリポジトリは実行できません")
+		return errors.New("submoduleを含むリポジトリは実行できません")
 	}
 	if out, err := c.Run(ctx, w.Tree, "ls-files", "--stage", "-z"); err != nil || out.Code != 0 {
-		return nil, cause.New("Gitの管理ファイル種別を確認できません", err)
+		return cause.New("Gitの管理ファイル種別を確認できません", err)
 	} else {
 		for _, entry := range strings.Split(out.Out, "\x00") {
 			if strings.HasPrefix(entry, "120000 ") || strings.HasPrefix(entry, "160000 ") {
-				return nil, errors.New("シンボリックリンク・submoduleを含むリポジトリは実行できません")
+				return errors.New("シンボリックリンク・submoduleを含むリポジトリは実行できません")
 			}
 		}
 	}
 	if data, err := os.ReadFile(filepath.Join(w.Tree, ".gitattributes")); err == nil && lfsFilterPattern.Match(data) {
-		return nil, errors.New("対象がGit LFSを含むためリポジトリを実行できません")
+		return errors.New("対象がGit LFSを含むためリポジトリを実行できません")
 	}
-	return w, nil
+	return nil
 }
 
 // discardMergeTree removes a merge tree created by the failed open, and its

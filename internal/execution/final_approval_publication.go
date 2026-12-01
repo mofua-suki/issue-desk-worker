@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"issue-desk-worker/internal/gitwork"
@@ -33,8 +34,40 @@ func (e *Executor) openFinalPublication(ctx context.Context, d Descriptor, p fin
 	if r.Branch != d.Branch || r.PR != d.PR {
 		return hold("保存された公開対象が配布対象と一致しません")
 	}
-	w, err := gitwork.Open(ctx, e.gitConfig(), d.Repo, base, d.Branch, d.ID)
+	if r.PendingRecovery != nil {
+		if r.PendingRecovery.Head != p.HeadSHA {
+			return hold("作業ツリーのheadが承認対象と一致しません")
+		}
+		records, err := e.Store.ListIssue(d.Repo, d.Issue)
+		if err != nil {
+			return nil, nil, workspaceOpenError{err}
+		}
+		o := &continuationOpen{e: e, ctx: ctx, d: d, r: r, base: base, fence: fence, sources: activeContinuationSources(d, r, records), required: true}
+		_, recoveryErr, boundaryErr := o.recoverWorkspace(e.gitConfig())
+		if boundaryErr != nil {
+			return nil, nil, boundaryErr
+		}
+		if recoveryErr != nil {
+			return nil, nil, workspaceOpenError{recoveryErr}
+		}
+	}
+	open := func(c gitwork.Config) (*gitwork.Workspace, error) {
+		if r.Recovery != nil {
+			return (&continuationOpen{ctx: ctx, d: d, r: r, base: base}).openRecordedRecovery(c)
+		}
+		if r.RetryTreeGeneration != nil {
+			if r.Tree != "" && r.Tree != gitwork.RetryTree(c, d.Repo, d.ID, *r.RetryTreeGeneration) {
+				return nil, errors.New("保存済み再試行先が一致しません")
+			}
+			return gitwork.OpenPreservedRetry(ctx, c, d.Repo, base, d.Branch, d.ID, *r.RetryTreeGeneration)
+		}
+		return gitwork.Open(ctx, c, d.Repo, base, d.Branch, d.ID)
+	}
+	w, err := open(e.gitConfig())
 	if err != nil {
+		if errors.Is(err, gitwork.ErrRecoveryHeadMismatch) {
+			return hold("作業ツリーのheadが承認対象と一致しません")
+		}
 		return nil, nil, workspaceOpenError{err}
 	}
 	r.Tree = w.Tree
@@ -47,6 +80,9 @@ func (e *Executor) openFinalPublication(ctx context.Context, d Descriptor, p fin
 	actual, err := w.Head(ctx)
 	if err != nil {
 		return hold("作業ツリーのheadを確認できません")
+	}
+	if r.Recovery != nil && actual != p.HeadSHA {
+		return hold("作業ツリーのheadが承認対象と一致しません")
 	}
 	if actual != p.HeadSHA {
 		if w.CheckTargetClean(ctx) != nil || !finalPublicationAncestor(ctx, w, actual, p.HeadSHA) {
@@ -69,7 +105,7 @@ func (e *Executor) openFinalPublication(ctx context.Context, d Descriptor, p fin
 			return hold("作業ツリーを承認対象headへ追従できません")
 		}
 		// Re-run Open's forbidden-file checks for the followed tree as well.
-		w, err = gitwork.Open(ctx, w.Config, d.Repo, base, d.Branch, d.ID)
+		w, err = open(w.Config)
 		if err != nil {
 			return nil, nil, workspaceOpenError{err}
 		}

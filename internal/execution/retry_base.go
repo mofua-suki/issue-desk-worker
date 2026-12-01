@@ -34,11 +34,36 @@ func (e *Executor) resetRetryBase(ctx context.Context, d Descriptor, r *journal.
 	branch := retryBaseBranch(d)
 	c := e.gitConfig()
 	holds := 0
-	if err := gitwork.PrepareRetry(ctx, c, d.Repo, d.ID, branch); errors.Is(err, gitwork.ErrRetryBranchExists) {
+	preserve := r.Recovery != nil || r.PendingRecovery != nil || r.RetryTreeGeneration != nil || len(r.RetiredRecoveries) != 0 || len(r.RetiredRetryTrees) != 0
+	var prepareErr error
+	if preserve {
+		prepareErr = gitwork.PreparePreservedRetry(ctx, c, d.Repo, d.ID, d.Generation, branch)
+	} else {
+		prepareErr = gitwork.PrepareRetry(ctx, c, d.Repo, d.ID, branch)
+	}
+	if errors.Is(prepareErr, gitwork.ErrRetryBranchExists) {
 		// Another PC already worked on this generation, so its review rounds still count.
 		holds = field[int](d.View, "reviewHolds")
-	} else if err != nil {
-		return err
+	} else if prepareErr != nil {
+		return prepareErr
+	}
+	if r.Recovery != nil {
+		r.RetiredRecoveries = append(r.RetiredRecoveries, *r.Recovery)
+		r.Recovery = nil
+	}
+	if r.PendingRecovery != nil {
+		r.RetiredRecoveries = append(r.RetiredRecoveries, *r.PendingRecovery)
+		r.PendingRecovery = nil
+	}
+	if preserve {
+		if hasJSON(r.Result) {
+			r.RetiredRecoveryResults = append(r.RetiredRecoveryResults, append(json.RawMessage(nil), r.Result...))
+		}
+		if r.RetryTreeGeneration != nil {
+			r.RetiredRetryTrees = append(r.RetiredRetryTrees, *r.RetryTreeGeneration)
+		}
+		generation := d.Generation
+		r.RetryTreeGeneration = &generation
 	}
 	r.Branch = branch
 	r.ContinuationBranch = nil

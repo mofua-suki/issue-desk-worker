@@ -5,9 +5,92 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
+
+func TestAntigravityImplementationFields(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/antigravity/plain.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(fixture, &root); err != nil {
+		t.Fatal(err)
+	}
+	var original string
+	if err := json.Unmarshal(root["result"], &original); err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal([]byte(original), &result); err != nil {
+		t.Fatal(err)
+	}
+	result["deleteFiles"] = []any{"obsolete.txt"}
+	result["addDependencies"] = []any{map[string]any{"name": "example", "version": "1.2.3", "dev": true}}
+	result["scopeExtensions"] = []any{map[string]any{"path": "extra.go", "reason": "required"}}
+	resultJSON, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"structured_output", "result"} {
+		t.Run(format, func(t *testing.T) {
+			var value any = json.RawMessage(resultJSON)
+			if format == "result" {
+				value = string(resultJSON)
+			}
+			input, err := json.Marshal(map[string]any{format: value})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var answer Answer
+			decoded, err := decodeAntigravity(string(input), &answer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Validate(decoded, false); err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(decoded, &got); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"deleteFiles", "addDependencies", "scopeExtensions"} {
+				if !reflect.DeepEqual(got[key], result[key]) {
+					t.Errorf("%s: got %v, want %v", key, got[key], result[key])
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravityFailureSession(t *testing.T) {
+	for _, tc := range []struct{ name, session, want string }{
+		{"new", "", "conv-output"}, {"existing", "conv-existing", "conv-existing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tree := filepath.Join(root, "runtime", "workspaces", "job")
+			if err := os.MkdirAll(tree, 0700); err != nil {
+				t.Fatal(err)
+			}
+			policy := Policy{Root: filepath.Join(root, "runtime"), Tree: tree, TokenFile: filepath.Join(root, "private", "token")}
+			settings := filepath.Join(root, "agy", "settings.json")
+			if err := PrepareAntigravity(settings, policy); err != nil {
+				t.Fatal(err)
+			}
+			exe := filepath.Join(root, "fake-agy")
+			if err := os.WriteFile(exe, []byte("#!/bin/sh\nprintf '%s\\n' '{\"conversation_id\":\"conv-output\"}'\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			a, err := Call(context.Background(), Request{Settings: Settings{Provider: "antigravity", Model: "fixture"}, Policy: policy, Antigravity: exe, AntigravitySettings: settings, Session: tc.session, Timeout: time.Second})
+			if err == nil || a.Session != tc.want {
+				t.Fatalf("session=%q error=%v, want %q and error", a.Session, err, tc.want)
+			}
+		})
+	}
+}
 
 func TestLegacyAntigravityReplyContract(t *testing.T) {
 	for _, name := range []string{"plain", "fenced", "metadata"} {
