@@ -192,13 +192,13 @@ func TestReviewProviderCall(t *testing.T) {
 	}
 	e := Executor{Store: &journal.Store{Root: root}, settingsSnapshot: &settingsSnapshot{}}
 	e.Config.RuntimeDir = root
-	e.Config.Git, e.Config.GiteaURL, e.Config.WorkerTokenFile = "git", "https://example.invalid", filepath.Join(root, "token")
+	e.Config.Git, e.Config.GiteaURL, e.Config.WorkerTokenFile = "git", "https://example.invalid", filepath.Join(root, "private", "token")
 	e.Config.Codex, e.Config.Claude, e.Config.Model = "codex", "claude", "model"
 	e.Config.Antigravity = &struct {
 		Command      string `json:"command"`
 		SettingsFile string `json:"settingsFile"`
 		Model        string `json:"model"`
-	}{Model: "model"}
+	}{Model: "model", SettingsFile: filepath.Join(t.TempDir(), "settings.json")}
 	for _, tc := range []struct {
 		selected string
 		fail     bool

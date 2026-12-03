@@ -723,7 +723,19 @@ func TestFinalApprovalPublicationStaleJournalEvidence(t *testing.T) {
 				// Even a valid transported test for the new head cannot make the
 				// saved old-head approval valid for it.
 				current := &journal.Record{ID: 1, Repo: r.Repo, Tree: filepath.Join(f.root, "pc-b"), Head: head, Base: f.git(f.root, "--git-dir", f.bare, "rev-parse", "refs/heads/main"), Result: implementationFixture()}
-				fixtureRecordEvidence(t, f, current, current.Tree)
+				otherStore, err := journal.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				func() {
+					originalStore := f.Executor.Store
+					f.Executor.Store = otherStore
+					defer func() { f.Executor.Store = originalStore }()
+					fixtureRecordEvidence(t, f, current, current.Tree)
+				}()
+				if err := otherStore.Close(); err != nil {
+					t.Fatal(err)
+				}
 				d.Result = encode(map[string]any{"implementationContent": head, "implementationResult": implementationFixture(), "fixedTest": current.Test})
 			}
 			f.Job.Raw = encode(d)

@@ -176,6 +176,7 @@ func decideReview(r *journal.Record, raw json.RawMessage, _ ...bool) (Review, js
 	delete(value, "deferredReviewItems")
 	delete(value, "deferredReviewDeliveries")
 	delete(value, "reviewComparisonBlocked")
+	delete(value, "currentReviewNotes")
 	delete(value, "reviewedHead")
 	delete(value, "reviewedGeneration")
 	delete(value, "reviewedEpoch")
@@ -237,6 +238,10 @@ func attachDeferredReviewItems(review Review, raw json.RawMessage, items []follo
 	}
 	var value map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &value)
+	if review.CurrentReviewNotes == nil {
+		notes := noDiffReviewNotes(review)
+		value["currentReviewNotes"] = encode(notes)
+	}
 	items = append([]followupProposalItem(nil), items...)
 	for i := range items {
 		for _, proposal := range reviewProposalItems(review) {

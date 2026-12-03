@@ -49,6 +49,9 @@ func (e *ExecutionError) ExecutionStage() string { return e.Stage }
 
 // SafeExecutionReason permits fixed messages and diagnostics sanitized by the executor.
 func (e *ExecutionError) SafeExecutionReason() string {
+	if errors.Is(e.Err, gitwork.ErrMirrorCorrupt) {
+		return "制御用リポジトリが破損し、ローカルの作業を復元できません"
+	}
 	if e.safeReason != "" {
 		return e.safeReason
 	}

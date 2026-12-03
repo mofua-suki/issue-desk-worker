@@ -75,6 +75,34 @@ func TestDelayedManualMergePushesTestedCommit(t *testing.T) {
 	}
 }
 
+func TestManualMergeKeepsRewoundSource(t *testing.T) {
+	f, p, base := delayedMergeFixture(t, false)
+	original := f.head
+	parent := f.git(f.root, "--git-dir", f.bare, "rev-parse", original+"^")
+	tested, rewound := false, false
+	f.PullOverride = func(pull *gitea.Pull) {
+		if tested && !rewound {
+			if pull.Head.SHA != original {
+				t.Errorf("post-test PR head = %s, want %s", pull.Head.SHA, original)
+			}
+			f.git(f.root, "--git-dir", f.bare, "update-ref", "refs/heads/"+f.Branch, parent, original)
+			rewound = true
+		}
+	}
+	result, err := f.Executor.mergeRequestedPullObserved(context.Background(), p, func(test TestResult) {
+		if !test.Passed {
+			t.Errorf("candidate test failed: %+v", test)
+		}
+		tested = true
+	})
+	if err != nil || result["status"] != "failed" || !strings.HasPrefix(fmt.Sprint(result["message"]), "PRブランチへのpushに失敗しました") || !tested || !rewound || f.MergePosts != 0 {
+		t.Fatalf("result=%v err=%v tested=%v rewound=%v merges=%d", result, err, tested, rewound, f.MergePosts)
+	}
+	if got := f.git(f.root, "--git-dir", f.bare, "rev-parse", "refs/heads/"+f.Branch, "refs/heads/main"); got != parent+"\n"+base {
+		t.Fatalf("source or default branch changed: %s", got)
+	}
+}
+
 func TestDelayedManualMergeRefusesChangesRequestedAfterPush(t *testing.T) {
 	f, p, _ := delayedMergeFixture(t, false)
 	original := f.head

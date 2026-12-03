@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+// antigravityNoShellGuidance precedes every Antigravity implementation prompt.
+// Print mode approves no command, so a command attempt is refused or ends the
+// turn without an answer. The fixed test is run by the controller and
+// acceptance is judged by the independent review (or the owner the execution
+// plan names); this states only those roles.
+const antigravityNoShellGuidance = "Antigravityで実装する場合、このセッションではコマンド（シェル）を実行できません。コマンドは承認されず、実行されません。ファイルの読み取り・検索・編集の道具だけで作業してください。依頼本文や受入条件に書かれたコマンド（rg・grep・テスト・ビルドなど）による確認は、このセッションの実装担当が流すものではありません。コマンドを試さず、そのコマンドが確かめる内容をファイルの読み取りで確かめ、条件を満たすように実装してください。この制約は、本文の確認手段に従うことやselfCheckに実行したコマンドを書くことなど、後に続く共通の指示のうちコマンドの実行に当たる部分にも優先します。流していない確認は実行したと書かず、selfCheckには読み取りで確かめた内容と、コマンドは未実行であることを書き、testsではnot_runにし、共通の決まりどおりunverifiedにも記録してください。実装の後、リポジトリの固定テストはコントローラーが実行し、受入条件を満たしているかは独立レビューが判定します（実行計画で別担当とされた外部確認・報告の実行と証跡は、その担当が扱います）。"
+
 func agyAnswerState(a providers.Answer) (string, bool) {
 	var result struct {
 		Status       string          `json:"status"`
@@ -105,15 +112,17 @@ func (e *Executor) callAI(ctx context.Context, d Descriptor, r *journal.Record, 
 		return e.continueAntigravity(ctx, d, r, prompt, files)
 	}
 	status, missing := agyAnswerState(answer)
-	if callErr != nil || len(answer.Denied) == 0 || status == "question" || missing {
-		return answer, callErr
+	// Print mode ends the turn without an answer when it soft-denies a command.
+	noAnswer := errors.Is(callErr, providers.ErrAntigravityNoAnswer)
+	if (callErr != nil && !noAnswer) || len(answer.Denied) == 0 || status == "question" || missing {
+		return answer, e.antigravityNoAnswer(answer, callErr, false)
 	}
 	changed, err := e.antigravityChanged(ctx, r)
 	if err != nil {
 		return answer, err
 	}
 	if changed {
-		return answer, nil
+		return answer, e.antigravityNoAnswer(answer, callErr, false)
 	}
 	reminder := prompt + "\nコントローラーの確認では作業ツリーに変更がありません。コマンドは拒否されました。コマンドを使わず、ファイルの読み取り・検索・編集だけで依頼を実装し、同じJSON契約で結果を返してください。"
 	answer, callErr = e.continueAntigravity(ctx, d, r, reminder, files)
@@ -128,7 +137,7 @@ func (e *Executor) callAI(ctx context.Context, d Descriptor, r *journal.Record, 
 		return e.continueAntigravity(ctx, d, r, prompt, files)
 	}
 	if callErr != nil {
-		return answer, callErr
+		return answer, e.antigravityNoAnswer(answer, callErr, true)
 	}
 	status, missing = agyAnswerState(answer)
 	if status == "question" || missing {
@@ -148,4 +157,26 @@ func (e *Executor) callAI(ctx context.Context, d Descriptor, r *journal.Record, 
 		answer.JSON = encode(result)
 	}
 	return answer, nil
+}
+
+// antigravityNoAnswer puts a reason code and the running Worker commit in front
+// of an answerless failure: agy_soft_deny_no_answer when the answerless turn
+// reported denied actions, agy_no_answer otherwise, with _after_reminder when
+// that turn was the reminder. Other failures are returned unchanged.
+func (e *Executor) antigravityNoAnswer(turn providers.Answer, err error, reminded bool) error {
+	if !errors.Is(err, providers.ErrAntigravityNoAnswer) {
+		return err
+	}
+	code := "agy_no_answer"
+	if len(turn.Denied) > 0 {
+		code = "agy_soft_deny_no_answer"
+	}
+	if reminded {
+		code += "_after_reminder"
+	}
+	revision := e.Revision
+	if revision == "" {
+		revision = "不明"
+	}
+	return fmt.Errorf("理由コード=%s Worker=%s: %w", code, revision, err)
 }

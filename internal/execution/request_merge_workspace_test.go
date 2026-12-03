@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,155 @@ import (
 	"testing"
 	"unicode/utf8"
 )
+
+func TestManualMergePullRefKeepsSameNamedBranch(t *testing.T) {
+	const pullRef = "refs/pull/1/head"
+	f := newPipeline(t, "approve")
+	p := directMergeRequest(t, f, "125-aabbccdd")
+	head := f.head
+	f.git(f.root, "--git-dir", f.bare, "update-ref", pullRef, head)
+	f.git(f.root, "--git-dir", f.bare, "update-ref", "refs/heads/"+pullRef, head)
+	f.Branch, f.pull = pullRef, false
+	f.NextRequest = &p.Request
+	f.Executor.Config.Assignments.Implementers = map[string][]string{p.Request.Repo: {"fixture"}}
+
+	if err := f.Executor.ProcessRequestsFor(context.Background(), []string{p.Request.Repo}); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := f.Executor.loadRequest(p.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct{ Status, MergeCommit string }
+	if err := json.Unmarshal(saved.Result, &result); err != nil || saved.Stage != "result" || result.Status != "merged" || result.MergeCommit != head {
+		t.Fatalf("stage=%s saved=%s err=%v", saved.Stage, saved.Result, err)
+	}
+	if f.MergePosts != 1 || len(f.RequestPosts) != 1 || f.RequestPosts[0] != "/api/v1/requests/"+p.Request.ID+"/result" {
+		t.Fatalf("merges=%d requests=%v", f.MergePosts, f.RequestPosts)
+	}
+	var sent struct{ Status, MergeCommit string }
+	if len(f.RequestResults) != 1 || json.Unmarshal(f.RequestResults[0], &sent) != nil || sent != result {
+		t.Fatalf("sent results=%s, saved=%+v", f.RequestResults, result)
+	}
+	for _, ref := range []string{pullRef, "refs/heads/" + pullRef} {
+		if got := f.git(f.root, "--git-dir", f.bare, "show-ref", "--verify", "--hash", ref); got != head {
+			t.Fatalf("ref %s changed: %s", ref, got)
+		}
+	}
+}
+
+func TestManualMergePullRef(t *testing.T) {
+	const pullRef = "refs/pull/1/head"
+	for _, branch := range []string{pullRef, "chat/direct"} {
+		t.Run(branch, func(t *testing.T) {
+			ctx := context.Background()
+			f := newPipeline(t, "approve")
+			p := directMergeRequest(t, f, "125-aabbccdd")
+			head := f.head
+			f.git(f.root, "--git-dir", f.bare, "update-ref", pullRef, head)
+			f.git(f.root, "--git-dir", f.bare, "update-ref", "-d", "refs/heads/"+f.Branch)
+			f.Branch, f.pull = branch, false // API reports the PR head independently of refs/heads.
+			f.NextRequest = &p.Request
+			f.Executor.Config.Assignments.Implementers = map[string][]string{p.Request.Repo: {"fixture"}}
+
+			if err := f.Executor.ProcessRequestsFor(ctx, []string{p.Request.Repo}); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := f.Executor.loadRequest(p.Request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result struct{ Status, MergeCommit string }
+			if err := json.Unmarshal(saved.Result, &result); err != nil || saved.Stage != "result" || result.Status != "merged" || result.MergeCommit != head {
+				t.Fatalf("stage=%s result=%s err=%v", saved.Stage, saved.Result, err)
+			}
+			if f.MergePosts != 1 || len(f.MergeHeads) != 1 || f.MergeHeads[0] != head || f.git(f.root, "--git-dir", f.bare, "rev-parse", "main") != head {
+				t.Fatalf("指定headをマージしていません: head=%s sent=%v", head, f.MergeHeads)
+			}
+			if len(f.RequestPosts) != 1 || f.RequestPosts[0] != "/api/v1/requests/"+p.Request.ID+"/result" {
+				t.Fatalf("受付に結果を報告していません: %v", f.RequestPosts)
+			}
+			if got := f.git(f.root, "--git-dir", f.bare, "for-each-ref", "--format=%(refname)", "refs/heads"); got != "refs/heads/main" {
+				t.Fatalf("マージで枝が作られました: %s", got)
+			}
+		})
+	}
+}
+
+func TestManualMergePullRefRejectsMismatchAndLookalike(t *testing.T) {
+	const pullRef = "refs/pull/1/head"
+	for _, mismatch := range []bool{true, false} {
+		name := "lookalike branch without PR ref"
+		if mismatch {
+			name = "PR ref disagrees with API and request"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newPipeline(t, "approve")
+			p := directMergeRequest(t, f, "125-aabbccdd")
+			f.pull = false
+			base := f.git(f.root, "--git-dir", f.bare, "rev-parse", "main")
+			if mismatch {
+				f.git(f.root, "--git-dir", f.bare, "update-ref", pullRef, base)
+			} else {
+				f.git(f.root, "--git-dir", f.bare, "update-ref", "refs/heads/"+pullRef, f.head)
+			}
+			testRan := false
+			result, err := f.Executor.mergeRequestedPullObserved(context.Background(), p, func(TestResult) { testRan = true })
+			if mismatch && (err != nil || result["status"] != "refused") {
+				t.Fatalf("SHA不一致を拒否していません: %v %v", result, err)
+			}
+			if !mismatch && (err == nil || result != nil) {
+				t.Fatalf("PR参照の欠落を検知していません: %v %v", result, err)
+			}
+			if testRan || f.MergePosts != 0 || f.git(f.root, "--git-dir", f.bare, "rev-parse", "main") != base {
+				t.Fatalf("未照合のheadを使いました: test=%v merges=%d", testRan, f.MergePosts)
+			}
+		})
+	}
+}
+
+func TestManualMergePullRefRejectsTagObject(t *testing.T) {
+	f := newPipeline(t, "approve")
+	p := directMergeRequest(t, f, "125-aabbccdd")
+	source := filepath.Join(f.root, "source")
+	f.git(source, "tag", "-am", "annotated tag", "release")
+	f.git(source, "push", f.bare, "refs/tags/release:refs/pull/1/head")
+	f.head = f.git(source, "rev-parse", "refs/tags/release")
+	f.pull = false
+	p.Request.Payload = encode(map[string]any{"number": 1, "head": f.head})
+
+	testRan := false
+	result, err := f.Executor.mergeRequestedPullObserved(context.Background(), p, func(TestResult) { testRan = true })
+	if err == nil || result != nil || testRan || f.MergePosts != 0 {
+		t.Fatalf("タグをPRのコミットとして扱いました: %v %v test=%v merges=%d", result, err, testRan, f.MergePosts)
+	}
+}
+
+func TestManualMergePullRefDoesNotRecreateSource(t *testing.T) {
+	const pullRef = "refs/pull/1/head"
+	for _, branch := range []string{pullRef, "chat/delayed"} {
+		t.Run(branch, func(t *testing.T) {
+			f, p, base := delayedMergeFixture(t, false)
+			f.git(f.root, "--git-dir", f.bare, "update-ref", pullRef, f.head)
+			f.git(f.root, "--git-dir", f.bare, "update-ref", "-d", "refs/heads/"+f.Branch)
+			f.Branch, f.pull = branch, false
+			want := "failed"
+			if branch == pullRef {
+				want = "refused"
+			}
+			result, err := f.Executor.mergeRequestedPull(context.Background(), p)
+			if err != nil || result["status"] != want || f.MergePosts != 0 {
+				t.Fatalf("更新先の枝が失われたPRを止めていません: %v %v merges=%d", result, err, f.MergePosts)
+			}
+			if f.git(f.root, "--git-dir", f.bare, "rev-parse", "main", pullRef) != base+"\n"+f.head {
+				t.Fatal("既定ブランチまたはPR参照を変更しました")
+			}
+			if got := f.git(f.root, "--git-dir", f.bare, "for-each-ref", "--format=%(refname)", "refs/heads"); got != "refs/heads/main" {
+				t.Fatalf("更新先の枝が作られました: %s", got)
+			}
+		})
+	}
+}
 
 func TestManualMergeRetriesKeepDirtyTreesAndIgnoreOldLocalBranch(t *testing.T) {
 	for _, detachOld := range []bool{false, true} {

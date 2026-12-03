@@ -9,7 +9,7 @@ import (
 	"issue-desk-worker/internal/journal"
 )
 
-// reviewPromptData removes delivery bookkeeping from an input-only copy.
+// reviewPromptData removes Worker bookkeeping from an input-only copy.
 // Preserve malformed reports as text so encoding the enclosing prompt cannot
 // silently discard their findings along with the invalid JSON.
 func reviewPromptData(raw json.RawMessage) json.RawMessage {
@@ -23,10 +23,13 @@ func reviewPromptData(raw json.RawMessage) json.RawMessage {
 		}
 		return encode(string(raw))
 	}
-	if _, ok := value["deferredReviewDeliveries"]; !ok {
+	_, hasDeliveries := value["deferredReviewDeliveries"]
+	_, hasNotes := value["currentReviewNotes"]
+	if !hasDeliveries && !hasNotes {
 		return append(json.RawMessage(nil), raw...)
 	}
 	delete(value, "deferredReviewDeliveries")
+	delete(value, "currentReviewNotes")
 	return encode(value)
 }
 

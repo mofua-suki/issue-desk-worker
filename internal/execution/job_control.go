@@ -170,12 +170,8 @@ func (e *Executor) Execute(ctx context.Context, job intake.Job, fence func(conte
 		var workspace workspaceOpenError
 		if errors.As(err, &workspace) {
 			// Opening failures are reported by runtime with their original kind.
-		} else if errors.Is(err, gitwork.ErrMirrorCorrupt) {
-			record, loadErr := e.Store.Load(job.ID)
-			protected := loadErr == nil && record != nil && (record.Repo != descriptor.Repo || record.Issue != descriptor.Issue || hasJSON(record.FinalState))
-			if !protected {
-				state, err = prestartHold(workCtx, fence, err, e.prestartReason("制御用リポジトリの破損", err))
-			}
+		} else if gitwork.IsMirrorTerminal(err) {
+			// Runtime reports the fixed diagnostic without replacing the journal.
 		} else if errors.As(err, &admission) && admission != nil && !errors.As(err, &giteaError) {
 			// Never replace a saved final result or report against a different target.
 			record, loadErr := e.Store.Load(job.ID)

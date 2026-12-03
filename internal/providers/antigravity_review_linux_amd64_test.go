@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -58,6 +59,7 @@ review_profile=$2
 [ "$5" = "$review_profile/settings.json" ]
 [ "$6" = /home/node/.gemini/antigravity-cli/settings.json ]
 [ -s "$review_profile/settings.json" ]
+cp "$review_profile/settings.json" "$0.settings"
 [ "$(cat "$review_profile/antigravity-oauth-token")" = 'synthetic marker' ]
 set -- "$review_profile"/*
 [ "$#" -eq 2 ]
@@ -94,6 +96,30 @@ printf '%s\n' '{"event":"init"}' '{"event":"step_update","step_update":{"step_ty
 	answer, err := runAntigravityReview(t.Context(), request, box, profile)
 	if err != nil || string(answer.JSON) != agyFixtureAnswer || answer.Session != "" {
 		t.Fatalf("synthetic review failed: outcome=%q err=%v", answer.Outcome, err)
+	}
+	settingsData, err := os.ReadFile(launcher + ".settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reviewSettings struct {
+		Permissions struct {
+			Deny []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(settingsData, &reviewSettings); err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{"command": true, "read_file": true, "write_file": true, "unsandboxed": true, "mcp": true, "read_url": true, "execute_url": true}
+	for _, rule := range reviewSettings.Permissions.Deny {
+		action, target, ok := strings.Cut(rule, "(")
+		if !ok || !allowed[action] || !strings.HasSuffix(target, ")") || len(target) < 2 || strings.ContainsAny(strings.TrimSuffix(target, ")"), "()") {
+			t.Fatalf("invalid review deny rule: %q", rule)
+		}
+	}
+	for action := range allowed {
+		if !slices.Contains(reviewSettings.Permissions.Deny, action+"(*)") {
+			t.Errorf("review does not deny %s", action)
+		}
 	}
 	if answer.Usage.Input == nil || *answer.Usage.Input != 7 || answer.Usage.Output == nil || *answer.Usage.Output != 3 {
 		t.Fatal("review usage was not captured")

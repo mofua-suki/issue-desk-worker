@@ -103,6 +103,7 @@ type pipelineFixture struct {
 	NextRequest        *monitorRequest
 	RequestKinds       []string
 	RequestPosts       []string
+	RequestResults     []json.RawMessage
 	HideNotices        bool
 	DropNoticeResponse bool
 	CurrentLeaseEpoch  int64
@@ -277,8 +278,12 @@ func newPipeline(t *testing.T, mode string) *pipelineFixture {
 			fmt.Fprintf(w, `{"number":1,"body":%q,"html_url":"http://fixture/pulls/1","head":{"sha":%q,"ref":%q,"repo":{"full_name":"owner/project"}},"base":{"ref":"main"}}`, f.Body, f.head, f.Branch)
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/v1/repos/owner/project/branches/"):
 			ref := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/owner/project/branches/")
-			commit := f.git(f.root, "--git-dir", f.bare, "rev-parse", "refs/heads/"+ref)
-			fmt.Fprintf(w, `{"commit":{"id":%q}}`, commit)
+			commit, err := exec.Command("git", "--git-dir", f.bare, "rev-parse", "--verify", "refs/heads/"+ref).Output()
+			if err != nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			fmt.Fprintf(w, `{"commit":{"id":%q}}`, strings.TrimSpace(string(commit)))
 		case r.URL.Path == "/api/v1/repos/owner/project/issues/7/comments" || r.URL.Path == "/api/v1/repos/owner/project/pulls/1/reviews":
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -354,6 +359,7 @@ func newPipeline(t *testing.T, mode string) *pipelineFixture {
 			base := f.git(f.root, "--git-dir", f.bare, "rev-parse", "refs/heads/main")
 			if f.pull {
 				f.head = f.git(f.root, "--git-dir", f.bare, "rev-parse", "refs/heads/"+f.Branch)
+				f.git(f.root, "--git-dir", f.bare, "update-ref", "refs/pull/1/head", f.head)
 			}
 			p := gitea.Pull{Number: 1, State: "open", Mergeable: true, Merged: f.merged, MergeCommitSHA: map[bool]string{true: f.head}[f.merged]}
 			p.Head.SHA = f.head
@@ -526,6 +532,16 @@ func newPipeline(t *testing.T, mode string) *pipelineFixture {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.RequestPosts = append(f.RequestPosts, r.URL.Path)
+			if strings.HasSuffix(r.URL.Path, "/result") {
+				var body struct {
+					Result json.RawMessage `json:"result"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				} else {
+					f.RequestResults = append(f.RequestResults, body.Result)
+				}
+			}
 			io.WriteString(w, `{}`)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/commands/") && strings.HasSuffix(r.URL.Path, "/ack"):
 			if f.AckStatus != 0 {
@@ -597,7 +613,7 @@ func newPipeline(t *testing.T, mode string) *pipelineFixture {
 				decision = "hold"
 				breaking = true
 			}
-			answer.JSON = encode(map[string]any{"decision": decision, "summary": "検査結果", "breaking": breaking, "tooLarge": false, "findings": []string{}, "findingKinds": []string{}, "findingSeverities": []string{}, "findingSpecs": []any{}, "followups": []string{}, "improvements": []string{}, "postMergeChecks": []string{}, "userJudgments": []string{}, "resolvableUncertainties": []string{}})
+			answer.JSON = encode(map[string]any{"decision": decision, "summary": "検査結果", "acceptanceObservations": []acceptanceObservation{{Text: "検査結果", Status: "other"}}, "breaking": breaking, "tooLarge": false, "findings": []string{}, "findingKinds": []string{}, "findingSeverities": []string{}, "findingSpecs": []any{}, "followups": []string{}, "improvements": []string{}, "postMergeChecks": []string{}, "userJudgments": []string{}, "resolvableUncertainties": []string{}})
 		}
 		return answer, nil
 	}

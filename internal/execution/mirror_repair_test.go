@@ -3,18 +3,80 @@ package execution
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"issue-desk-worker/internal/gitwork"
+	"issue-desk-worker/internal/intake"
+	workerruntime "issue-desk-worker/internal/runtime"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
+
+func mirrorTreeSnapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	result := map[string]string{}
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		value := info.Mode().String()
+		if info.Mode().IsRegular() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			value += fmt.Sprintf(" %x", sha256.Sum256(data))
+		} else if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			value += target
+		}
+		result[rel] = value
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestMirrorRecoverableCorruptionStopsRequiredContinuation(t *testing.T) {
+	f, r, _ := recoveryFixture(t)
+	mirror := filepath.Join(f.Executor.Config.RuntimeDir, "control", "repos", "owner__project.git")
+	id := f.git(f.root, "--git-dir", mirror, "rev-parse", "refs/remotes/origin/main")
+	corruptMirrorObject(t, mirror, id)
+	if err := os.WriteFile(filepath.Join(r.Tree, "untracked.txt"), []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	beforeMirror, beforeTree := mirrorTreeSnapshot(t, mirror), mirrorTreeSnapshot(t, r.Tree)
+	state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+	var recovery *gitwork.MirrorRecoveryRequired
+	if !errors.As(err, &recovery) || errors.Is(err, gitwork.ErrMirrorCorrupt) || len(recovery.Objects) != 1 || recovery.Objects[0] != id {
+		t.Fatalf("state=%+v recovery=%+v err=%v", state, recovery, err)
+	}
+	if len(f.Calls) != 0 || !reflect.DeepEqual(beforeMirror, mirrorTreeSnapshot(t, mirror)) || !reflect.DeepEqual(beforeTree, mirrorTreeSnapshot(t, r.Tree)) {
+		t.Fatal("continuation changed the mirror or saved workspace, or ran a provider")
+	}
+	path := gitwork.RecoveryTree(f.Executor.gitConfig(), r.Repo, r.ID, r.Generation, f.Job.LeaseEpoch)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recovery tree exists: %v", err)
+	}
+}
 
 func corruptMirrorObject(t *testing.T, mirror, id string) string {
 	t.Helper()
@@ -27,23 +89,10 @@ func corruptMirrorObject(t *testing.T, mirror, id string) string {
 	}
 	return path
 }
-func quarantineObjects(t *testing.T, root, id string) {
-	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(root, "control", "quarantine", "owner__project", "*", id))
-	if err != nil || len(matches) != 1 {
-		t.Fatalf("quarantined object: %v %v", matches, err)
-	}
-}
 func TestMirrorCorruptObjectRepairsAndFetches(t *testing.T) {
 	f := newPipeline(t, "approve")
 	w := continuationWorkspace(t, f)
 	head := continuationCommit(t, f, w.Tree, "local.txt", "local")
-	// An unreachable tree can refer to an object that is no longer present.
-	cmdTree := exec.Command("git", "--git-dir", w.Mirror, "mktree", "--missing")
-	cmdTree.Stdin = strings.NewReader("100644 blob 1111111111111111111111111111111111111111\tmissing.txt\n")
-	if output, err := cmdTree.CombinedOutput(); err != nil {
-		t.Fatalf("create unreachable tree: %v %s", err, output)
-	}
 	if err := os.WriteFile(filepath.Join(w.Tree, "dirty.txt"), []byte("dirty"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -52,27 +101,18 @@ func TestMirrorCorruptObjectRepairsAndFetches(t *testing.T) {
 	source := filepath.Join(f.root, "source")
 	continuationCommit(t, f, source, "upstream.txt", "upstream")
 	f.git(source, "push", f.bare, "main")
-	upstream := f.git(source, "rev-parse", "HEAD")
-	cmd := exec.Command("git", "--git-dir", w.Mirror, "fetch", "--prune", "origin")
-	if output, err := cmd.CombinedOutput(); err == nil || !strings.Contains(strings.ToLower(string(output)), "object") {
-		t.Fatalf("expected corrupt fetch: %v %s", err, output)
+	var recovery *gitwork.MirrorRecoveryRequired
+	if err := w.Fetch(context.Background()); !errors.As(err, &recovery) || errors.Is(err, gitwork.ErrMirrorCorrupt) || len(recovery.Objects) != 1 || recovery.Objects[0] != id {
+		t.Fatalf("recovery: %v", err)
 	}
-	var logs bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&logs)
-	defer log.SetOutput(old)
-	if err := w.Fetch(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	quarantineObjects(t, f.Executor.Config.RuntimeDir, id)
-	if err := w.Fetch(context.Background()); err != nil {
-		t.Fatalf("fetch with quarantine history: %v", err)
+	if data, err := os.ReadFile(path); err != nil || len(data) != 0 {
+		t.Fatalf("corrupt object changed: %v", err)
 	}
 	if got := f.git(w.Tree, "show", "HEAD:local.txt"); got != "local" {
 		t.Fatalf("local branch content: %q", got)
 	}
-	if f.git(f.root, "--git-dir", w.Mirror, "rev-parse", "refs/remotes/origin/main") != upstream {
-		t.Fatal("remote branch did not advance")
+	if f.git(f.root, "--git-dir", w.Mirror, "rev-parse", "refs/remotes/origin/main") != id {
+		t.Fatal("remote ref changed")
 	}
 	if f.git(w.Tree, "rev-parse", "HEAD") != head {
 		t.Fatal("local commit changed")
@@ -81,26 +121,8 @@ func TestMirrorCorruptObjectRepairsAndFetches(t *testing.T) {
 	if err != nil || string(data) != "dirty" {
 		t.Fatalf("dirty file: %q %v", data, err)
 	}
-	if !strings.Contains(logs.String(), "quarantined=1") || strings.Contains(logs.String(), path) || strings.Contains(logs.String(), f.Executor.Config.WorkerTokenFile) {
-		t.Fatalf("unsafe repair log: %s", logs.String())
-	}
-	f.git(f.root, "--git-dir", w.Mirror, "repack", "-ad")
-	if err := w.Fetch(context.Background()); err != nil {
-		t.Fatalf("fetch with packed local objects: %v", err)
-	}
-	localBlob := f.git(w.Tree, "rev-parse", "HEAD:local.txt")
-	localPath := filepath.Join(w.Mirror, "objects", localBlob[:2], localBlob[2:])
-	if err := os.MkdirAll(filepath.Dir(localPath), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(localPath, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Fetch(context.Background()); !errors.Is(err, gitwork.ErrMirrorCorrupt) {
-		t.Fatalf("unreadable local object: %v", err)
-	}
 }
-func TestMirrorCorruptUnpublishedWorkHolds(t *testing.T) {
+func TestMirrorCorruptUnpublishedWorkDiagnostic(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		t.Run(map[bool]string{false: "open", true: "retry"}[retry], func(t *testing.T) {
 			f := newPipeline(t, "approve")
@@ -121,19 +143,67 @@ func TestMirrorCorruptUnpublishedWorkHolds(t *testing.T) {
 				d.View["retryFromBase"] = encode(map[string]int{"generation": d.Generation})
 				f.Job.Raw = encode(d)
 			}
-			state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+			before, err := f.Executor.Store.Load(f.Job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeJSON, _ := json.Marshal(before)
+			api := &diagnosticRunnerAPI{assignment: intake.Assignment{Job: &f.Job, Lease: &intake.Lease{Epoch: f.Job.LeaseEpoch, ExpiresAt: time.Now().Add(time.Minute)}}, states: make(chan intake.State, 1)}
+			executor := diagnosticRunnerExecutor{executor: f.Executor, errors: make(chan error, 1)}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			var logs bytes.Buffer
+			old := log.Writer()
+			log.SetOutput(&logs)
+			go func() {
+				done <- (workerruntime.Runner{API: api, Executor: executor, Capacity: 1, RenewInterval: time.Hour}).Run(ctx)
+			}()
+			state, err := <-api.states, <-executor.errors
+			cancel()
+			<-done
+			log.SetOutput(old)
 			var view struct {
-				Error struct{ Stage, Reason string } `json:"lastExecutionError"`
+				Error map[string]string `json:"lastExecutionError"`
 			}
-			if retry && (err != nil || state.Status != "held" || state.HoldReason != "review_held" || json.Unmarshal(state.View, &view) != nil || view.Error.Stage != "implement" || !strings.Contains(view.Error.Reason, "破損")) || !retry && (err == nil || state.Status == "held") {
-				t.Fatalf("state=%+v view=%+v err=%v", state, view, err)
+			if json.Unmarshal(state.View, &view) != nil || view.Error["kind"] != "execution_error" || view.Error["reason"] != "制御用リポジトリが破損し、ローカルの作業を復元できません" || view.Error["stage"] != "implement" || view.Error["at"] == "" || strings.Contains(logs.String()+string(state.View), head) || strings.Contains(logs.String()+string(state.View), f.Executor.Config.WorkerTokenFile) {
+				t.Fatalf("unsafe report: state=%+v log=%s", state, logs.String())
 			}
-			quarantineObjects(t, f.Executor.Config.RuntimeDir, head)
+			check := func(stateStatus, holdReason string, err error) {
+				t.Helper()
+				var diagnostic *ExecutionError
+				if !errors.Is(err, gitwork.ErrMirrorCorrupt) || !errors.As(err, &diagnostic) || diagnostic.SafeExecutionReason() != "制御用リポジトリが破損し、ローカルの作業を復元できません" || diagnostic.ExecutionStage() != "implement" || stateStatus == "held" || holdReason == "review_held" {
+					t.Fatalf("status=%s hold=%s err=%v", stateStatus, holdReason, err)
+				}
+			}
+			check(state.Status, state.HoldReason, err)
+			if retry {
+				after, loadErr := f.Executor.Store.Load(f.Job.ID)
+				if loadErr != nil {
+					t.Fatal(loadErr)
+				}
+				afterJSON, _ := json.Marshal(after)
+				if !bytes.Equal(beforeJSON, afterJSON) {
+					t.Fatal("retry changed saved journal")
+				}
+				checks := 0
+				_, fenceErr := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error {
+					checks++
+					if checks == 2 {
+						return intake.ErrJobReleased
+					}
+					return nil
+				})
+				if !errors.Is(fenceErr, intake.ErrJobReleased) {
+					t.Fatalf("lease lost after retry preparation: %v", fenceErr)
+				}
+			}
+			corrupt := filepath.Join(w.Mirror, "objects", head[:2], head[2:])
+			if data, err := os.ReadFile(corrupt); err != nil || len(data) != 0 {
+				t.Fatalf("corrupt object changed: %v", err)
+			}
 			f.Job.LeaseEpoch++
 			state, err = f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
-			if retry && (err != nil || state.Status != "held" || state.HoldReason != "review_held" || !strings.Contains(string(state.View), "復元できません")) || !retry && (err == nil || state.Status == "held") {
-				t.Fatalf("repeat state=%+v err=%v", state, err)
-			}
+			check(state.Status, state.HoldReason, err)
 			data, err := os.ReadFile(filepath.Join(w.Tree, "dirty.txt"))
 			if err != nil || string(data) != "dirty" {
 				t.Fatalf("dirty file: %q %v", data, err)
@@ -146,36 +216,74 @@ func TestMirrorCorruptUnpublishedWorkHolds(t *testing.T) {
 	}
 }
 
+func TestMirrorRetryTransportAndLeaseBoundaries(t *testing.T) {
+	for _, message := range []string{"connection refused", "unexpected disconnect", "early EOF"} {
+		t.Run(message, func(t *testing.T) {
+			f := newPipeline(t, "approve")
+			continuationWorkspace(t, f)
+			var d Descriptor
+			if err := json.Unmarshal(f.Job.Raw, &d); err != nil {
+				t.Fatal(err)
+			}
+			d.View["retryFromBase"] = encode(map[string]int{"generation": d.Generation})
+			f.Job.Raw = encode(d)
+			before, err := f.Executor.Store.Load(f.Job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeJSON, _ := json.Marshal(before)
+			script := filepath.Join(f.root, "failed-git")
+			writeFixtureGit(t, script, "#!/bin/sh\ncase \" $* \" in\n *' fetch '* ) echo '"+message+" secret-token' >&2; exit 128;;\nesac\nexec /usr/bin/git \"$@\"\n")
+			f.Executor.Config.Git = script
+			var logs bytes.Buffer
+			old := log.Writer()
+			log.SetOutput(&logs)
+			state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+			log.SetOutput(old)
+			var diagnostic *ExecutionError
+			if err == nil || errors.Is(err, gitwork.ErrMirrorCorrupt) || !errors.As(err, &diagnostic) || diagnostic.SafeExecutionReason() == "制御用リポジトリが破損し、ローカルの作業を復元できません" || strings.Contains(logs.String()+string(state.View)+string(state.Result)+diagnostic.SafeExecutionReason(), "secret-token") {
+				t.Fatalf("unexpected transport result: %+v %v", state, err)
+			}
+			after, err := f.Executor.Store.Load(f.Job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterJSON, _ := json.Marshal(after)
+			if !bytes.Equal(beforeJSON, afterJSON) {
+				t.Fatal("saved journal changed")
+			}
+		})
+	}
+	t.Run("lease lost", func(t *testing.T) {
+		f := newPipeline(t, "approve")
+		continuationWorkspace(t, f)
+		var d Descriptor
+		if err := json.Unmarshal(f.Job.Raw, &d); err != nil {
+			t.Fatal(err)
+		}
+		d.View["retryFromBase"] = encode(map[string]int{"generation": d.Generation})
+		f.Job.Raw = encode(d)
+		_, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return intake.ErrJobReleased })
+		if !errors.Is(err, intake.ErrJobReleased) || errors.Is(err, gitwork.ErrMirrorCorrupt) {
+			t.Fatalf("lease loss: %v", err)
+		}
+	})
+}
+
 func TestMirrorFetchBatchDeadline(t *testing.T) {
 	f := newPipeline(t, "approve")
 	w := continuationWorkspace(t, f)
 	continuationCommit(t, f, w.Tree, "local.txt", "local")
-	quarantine := filepath.Join(f.Executor.Config.RuntimeDir, "control", "quarantine", "owner__project", "previous")
-	if err := os.MkdirAll(quarantine, 0700); err != nil {
-		t.Fatal(err)
-	}
-	missing := exec.Command("git", "--git-dir", w.Mirror, "mktree", "--missing")
-	missing.Stdin = strings.NewReader("040000 tree 1111111111111111111111111111111111111111\tmissing\n")
-	tree, err := missing.CombinedOutput()
-	if err != nil {
-		t.Fatalf("create missing reference: %v %s", err, tree)
-	}
-	f.git(f.root, "--git-dir", w.Mirror, "update-ref", "refs/tags/unrelated", strings.TrimSpace(string(tree)))
 	git, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
 	}
 	wrapper := filepath.Join(f.root, "delayed-git")
 	script := fmt.Sprintf(`#!/usr/bin/env python3
-import os, subprocess, sys, time
+import os, sys, time
 git = %q
-if "cat-file" in sys.argv and "--batch" in sys.argv:
-    child = subprocess.Popen([git] + sys.argv[1:], stdin=sys.stdin.buffer, stdout=subprocess.PIPE)
-    sys.stdout.buffer.write(child.stdout.readline())
-    sys.stdout.buffer.write(child.stdout.read(1))
-    sys.stdout.buffer.flush()
+if "fsck" in sys.argv:
     time.sleep(310)
-    sys.exit(child.wait())
 os.execv(git, [git] + sys.argv[1:])
 `, git)
 	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
@@ -191,10 +299,6 @@ os.execv(git, [git] + sys.argv[1:])
 func TestMirrorFetchLargeReachableHistory(t *testing.T) {
 	f := newPipeline(t, "approve")
 	w := continuationWorkspace(t, f)
-	quarantine := filepath.Join(f.Executor.Config.RuntimeDir, "control", "quarantine", "owner__project", "previous")
-	if err := os.MkdirAll(quarantine, 0700); err != nil {
-		t.Fatal(err)
-	}
 	var input strings.Builder
 	input.WriteString("commit refs/heads/large-history\ncommitter Test <test@example.invalid> 1700000000 +0000\ndata 5\nlarge\n")
 	prefix := strings.Repeat(strings.Repeat("d", 200)+"/", 5)
@@ -207,26 +311,6 @@ func TestMirrorFetchLargeReachableHistory(t *testing.T) {
 	importer.Stdin = strings.NewReader(input.String())
 	if out, err := importer.CombinedOutput(); err != nil {
 		t.Fatalf("create reachable history: %v %s", err, out)
-	}
-	dangling := exec.Command("git", "--git-dir", w.Mirror, "mktree", "--missing")
-	dangling.Stdin = strings.NewReader("100644 blob 2222222222222222222222222222222222222222\tdangling.txt\n")
-	if out, err := dangling.CombinedOutput(); err != nil {
-		t.Fatalf("create dangling tree: %v %s", err, out)
-	}
-	missing := exec.Command("git", "--git-dir", w.Mirror, "mktree", "--missing")
-	missing.Stdin = strings.NewReader("040000 tree 1111111111111111111111111111111111111111\tmissing\n")
-	treeOutput, err := missing.CombinedOutput()
-	if err != nil {
-		t.Fatalf("create unreachable tree: %v %s", err, treeOutput)
-	}
-	treeID := strings.TrimSpace(string(treeOutput))
-	ref := exec.Command("git", "--git-dir", w.Mirror, "update-ref", "refs/tags/unrelated", treeID)
-	if out, err := ref.CombinedOutput(); err != nil {
-		t.Fatalf("create unrelated reference: %v %s", err, out)
-	}
-	fsck := exec.Command("git", "--git-dir", w.Mirror, "fsck", "--full")
-	if out, err := fsck.CombinedOutput(); err == nil || !strings.Contains(string(out), "missing") {
-		t.Fatalf("expected missing unreachable object: %v %s", err, out)
 	}
 	list := exec.Command("git", "--git-dir", w.Mirror, "rev-list", "--objects", "--branches")
 	pipe, err := list.StdoutPipe()
@@ -246,22 +330,8 @@ func TestMirrorFetchLargeReachableHistory(t *testing.T) {
 	if length <= 8<<20 {
 		t.Fatalf("reachable listing is only %d bytes", length)
 	}
-	logPath := filepath.Join(f.root, "git-calls")
-	wrapper := filepath.Join(f.root, "count-git")
-	script := fmt.Sprintf("#!/bin/sh\nprintf 'call\\n' >> %q\nexec /usr/bin/git \"$@\"\n", logPath)
-	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	w.Config.Git = wrapper
 	if err := w.Fetch(context.Background()); err != nil {
 		t.Fatalf("fetch: %v", err)
-	}
-	calls, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if count := strings.Count(string(calls), "call\n"); count > 10 || count < 4 {
-		t.Fatalf("unexpected Git invocation count: %d", count)
 	}
 	id := f.git(f.root, "--git-dir", w.Mirror, "rev-parse", "refs/heads/large-history:"+prefix+"file-08999")
 	path := filepath.Join(w.Mirror, "objects", id[:2], id[2:])
@@ -271,7 +341,8 @@ func TestMirrorFetchLargeReachableHistory(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Fetch(context.Background()); !errors.Is(err, gitwork.ErrMirrorCorrupt) {
-		t.Fatalf("corrupt reachable object: %v", err)
+	var recovery *gitwork.MirrorRecoveryRequired
+	if err := w.Fetch(context.Background()); !errors.As(err, &recovery) || len(recovery.Objects) != 1 || recovery.Objects[0] != id {
+		t.Fatalf("packed object recovery: %v", err)
 	}
 }

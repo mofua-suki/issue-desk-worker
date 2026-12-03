@@ -69,7 +69,7 @@ func instructionMarkdown(name string) bool {
 	case "agents.md", "claude.md", "gemini.md", "copilot-instructions.md":
 		return true
 	}
-	for _, directory := range []string{"/.claude/commands/", "/.claude/rules/", "/.claude/skills/", "/.claude/agents/", "/.github/instructions/", "/.github/prompts/", "/.cursor/rules/"} {
+	for _, directory := range []string{"/.claude/commands/", "/.claude/rules/", "/.claude/skills/", "/.claude/agents/", "/.agents/skills/", "/.agents/rules/", "/.github/instructions/", "/.github/prompts/", "/.cursor/rules/"} {
 		if strings.Contains("/"+lower, directory) {
 			return true
 		}

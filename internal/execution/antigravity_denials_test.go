@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"issue-desk-worker/internal/intake"
 	"issue-desk-worker/internal/jobspec"
@@ -93,6 +94,64 @@ func TestAntigravityCommandDenialGetsOneSameConversationReminder(t *testing.T) {
 			}
 			r, _ := f.Executor.Store.Load(1)
 			if r.ProviderSwitch != nil || len(r.AntigravityDenied) != 2 && !repair {
+				t.Fatal("想定内コマンド拒否で切替", r)
+			}
+		})
+	}
+}
+func TestAntigravitySoftDeniedCommandWithoutAnswerGetsOneSameConversationReminder(t *testing.T) {
+	for _, mode := range []string{"unchanged-fails", "file-repair", "changed-no-reminder"} {
+		t.Run(mode, func(t *testing.T) {
+			agyHoldFixture(t)
+			// Without a reminder there is no continuation and no usage gate.
+			f := antigravityPipeline(t, mode != "changed-no-reminder")
+			f.Executor.Revision = "59a2e1436811de6e025a808b2ff3b288a61133ce"
+			original := f.Executor.Call
+			calls := []string{}
+			turn := 0
+			f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+				calls = append(calls, req.Settings.Provider)
+				if req.Review {
+					return original(ctx, req)
+				}
+				turn++
+				if turn == 2 {
+					if req.Session != "conv-1" || !strings.Contains(req.Prompt, "コマンドを使わず") {
+						t.Fatal("同会話の念押しではありません", req.Session, req.Prompt)
+					}
+					if mode == "file-repair" {
+						_ = os.WriteFile(filepath.Join(req.Policy.Tree, "feature.txt"), []byte("accepted feature\n"), 0600)
+						return agyMeasured(), nil
+					}
+				}
+				if mode == "changed-no-reminder" {
+					_ = os.WriteFile(filepath.Join(req.Policy.Tree, "feature.txt"), []byte("partial\n"), 0600)
+				}
+				// Print mode soft-denied the command and ended the turn with an empty response.
+				a := agyMeasured(deniedRaw(map[string]any{"action": "command", "display_name": "RunCommand"}))
+				a.JSON = nil
+				return a, fmt.Errorf("応答エラー: %w: keys=response,status status=SUCCESS excerpt=", providers.ErrAntigravityNoAnswer)
+			}
+			out, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "file-repair":
+				if out.Status != "merged" || strings.Join(calls, ",") != "antigravity,antigravity,codex" {
+					t.Fatal(out, calls)
+				}
+			case "unchanged-fails":
+				if out.Status != "failed" || strings.Join(calls, ",") != "antigravity,antigravity" || !strings.HasPrefix(failureSummary(t, out), "理由コード=agy_soft_deny_no_answer_after_reminder Worker="+f.Executor.Revision) {
+					t.Fatal(out, calls)
+				}
+			default:
+				if out.Status != "failed" || strings.Join(calls, ",") != "antigravity" || !strings.HasPrefix(failureSummary(t, out), "理由コード=agy_soft_deny_no_answer Worker="+f.Executor.Revision) {
+					t.Fatal(out, calls)
+				}
+			}
+			r, _ := f.Executor.Store.Load(1)
+			if r.ProviderSwitch != nil {
 				t.Fatal("想定内コマンド拒否で切替", r)
 			}
 		})

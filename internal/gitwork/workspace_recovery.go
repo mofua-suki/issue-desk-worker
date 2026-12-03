@@ -169,10 +169,8 @@ func OpenRecovery(ctx context.Context, c Config, repo, base, branch string, id i
 	if err := cleanupDirectory(w.Mirror); err != nil {
 		return nil, err
 	}
-	if !create {
-		if err := w.fetch(ctx); err != nil {
-			return nil, err
-		}
+	if err := w.fetch(ctx); err != nil {
+		return nil, err
 	}
 	if create {
 		if _, err := os.Lstat(w.Tree); !errors.Is(err, os.ErrNotExist) {

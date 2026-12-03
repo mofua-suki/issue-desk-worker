@@ -226,6 +226,14 @@ func TestDiffFingerprintChangesWhenFollowNeededConflictResolved(t *testing.T) {
 	git("checkout", "-q", "-")
 	git("update-ref", "refs/remotes/origin/trunk", moved)
 	git("merge", "-q", "--no-edit", "-X", "ours", "refs/remotes/origin/trunk")
+	head, err := w.Head(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, own, err := DiffFingerprintWithOwnHead(context.Background(), w.Config, w.Tree, "refs/remotes/origin/trunk", head)
+	if err != nil || own != head {
+		t.Fatalf("conflict ownHead=%s head=%s err=%v", own, head, err)
+	}
 	if got := fingerprintOf(t, w); got == before {
 		t.Fatal("競合を解いた取り込みを、取り込みだけと扱いました")
 	}
@@ -289,5 +297,40 @@ func TestDiffFingerprintChangesWhenFollowComesAfterEditedMerge(t *testing.T) {
 	sameChangesFollow(t, w, "shared.txt", strings.Replace(sharedLines, "one", "First", 1))
 	if got := fingerprintOf(t, w); got == before {
 		t.Fatal("手で編集したマージの後の取り込みで、編集を見落としました")
+	}
+}
+
+func TestDiffOwnHeadAcrossFollowMerges(t *testing.T) {
+	for _, edited := range []bool{false, true} {
+		t.Run(map[bool]string{false: "clean", true: "edited_then_reverted"}[edited], func(t *testing.T) {
+			w, _ := fingerprintWorkspace(t)
+			a := sameChangesCommit(t, w, "feature.txt", "feature\n", "feature")
+			before := fingerprintOf(t, w)
+			sameChangesFollow(t, w, "keep.txt", "first\n")
+			if edited {
+				if err := os.WriteFile(filepath.Join(w.Tree, "extra.txt"), []byte("temporary\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				cleanupTestGit(t, w.Tree, "add", "extra.txt")
+				cleanupTestGit(t, w.Tree, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--amend", "--no-edit")
+			}
+			sameChangesFollow(t, w, "keep.txt", "second\n")
+			if edited {
+				cleanupTestGit(t, w.Tree, "rm", "-q", "extra.txt")
+				cleanupTestGit(t, w.Tree, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--amend", "--no-edit")
+			}
+			head, err := w.Head(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fp, own, err := DiffFingerprintWithOwnHead(context.Background(), w.Config, w.Tree, "refs/remotes/origin/trunk", head)
+			want := a
+			if edited {
+				want = head
+			}
+			if err != nil || own != want || fp != before {
+				t.Fatalf("fingerprint=%s want=%s own=%s want=%s err=%v", fp, before, own, want, err)
+			}
+		})
 	}
 }

@@ -11,7 +11,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-X main.revision=${ISSUE_DESK_REV
  && CGO_ENABLED=0 go build -trimpath -o /out/hostd ./cmd/hostd
 
 FROM node:26.13.1-bookworm-slim AS worker-base
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl xz-utils chromium-headless-shell bubblewrap=0.8.0-2+deb12u1 \
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl xz-utils chromium-headless-shell fonts-noto-cjk fontconfig bubblewrap=0.8.0-2+deb12u1 \
  && git config --system --add safe.directory /opt/flutter \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /app /state /data/codex /data/claude /data/agy/gemini /data/agy/config /opt/agent-tools \

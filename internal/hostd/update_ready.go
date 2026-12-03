@@ -2,6 +2,7 @@ package hostd
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 )
@@ -51,34 +52,55 @@ func (r *Runtime) waitReadyUntil(ctx context.Context, s *UpdateState, limit time
 		if err != nil {
 			return "ready_failed", nil
 		}
-		next, err := r.snapshot(ctx, current)
+		observeCtx := ctx
+		cancel := func() {}
+		boundaryReason := "ready_failed"
+		if !checkExpired {
+			boundary := deadline
+			if !limit.IsZero() && limit.Before(boundary) {
+				boundary = limit
+				boundaryReason = "wait_timeout"
+			}
+			observeCtx, cancel = context.WithTimeout(ctx, boundary.Sub(r.Now()))
+		}
+		next, err := r.snapshot(observeCtx, current)
+		observeErr := observeCtx.Err()
+		cancel()
+		if ctx.Err() != nil {
+			return "cancelled", nil
+		}
+		if observeErr != nil && !checkExpired {
+			return boundaryReason, nil
+		}
 		if err != nil {
-			if ctx.Err() != nil {
-				return "cancelled", nil
+			var connection *apiConnectionError
+			var status *apiStatusError
+			if checkExpired || !(errors.As(err, &connection) || errors.As(err, &status) && (status.Status == 429 || status.Status >= 500 && status.Status <= 599)) {
+				return "ready_failed", nil
 			}
-			return "ready_failed", nil
-		}
-		if result != nil {
-			result.CountsKnown = numeric(next.Heartbeat)
-			if result.CountsKnown {
-				result.Implementing = *next.Heartbeat.Implementing
-				result.Publishing = *next.Heartbeat.Publishing
+		} else {
+			if result != nil {
+				result.CountsKnown = numeric(next.Heartbeat)
+				if result.CountsKnown {
+					result.Implementing = *next.Heartbeat.Implementing
+					result.Publishing = *next.Heartbeat.Publishing
+				}
 			}
-		}
-		valid := fresh(next.Heartbeat, s.UpdateStarted, r.Now()) && targetRevision(next.Heartbeat, s.Target)
-		if (checkExpired || !r.Now().After(deadline)) && valid && next.Heartbeat.Ready {
-			return "ready", nil
-		}
-		if checkExpired {
-			return "ready_failed", nil
-		}
-		// Preserve the normal update's wait for a worker finishing owned work.
-		if valid && numeric(next.Heartbeat) && (*next.Heartbeat.Implementing > 0 || *next.Heartbeat.Publishing > 0) {
-			deadline = r.Now().Add(time.Duration(r.Config.ReadySeconds) * time.Second)
-			if persist && !deadline.Equal(s.ReadyDeadline) {
-				s.ReadyDeadline = deadline
-				if err := r.save("state.json", s); err != nil {
-					return "", err
+			valid := fresh(next.Heartbeat, s.UpdateStarted, r.Now()) && targetRevision(next.Heartbeat, s.Target)
+			if (checkExpired || !r.Now().After(deadline)) && valid && next.Heartbeat.Ready {
+				return "ready", nil
+			}
+			if checkExpired {
+				return "ready_failed", nil
+			}
+			// Preserve the normal update's wait for a worker finishing owned work.
+			if valid && numeric(next.Heartbeat) && (*next.Heartbeat.Implementing > 0 || *next.Heartbeat.Publishing > 0) {
+				deadline = r.Now().Add(time.Duration(r.Config.ReadySeconds) * time.Second)
+				if persist && !deadline.Equal(s.ReadyDeadline) {
+					s.ReadyDeadline = deadline
+					if err := r.save("state.json", s); err != nil {
+						return "", err
+					}
 				}
 			}
 		}

@@ -150,7 +150,7 @@ func (c *testCycle) run() (TestResult, error) {
 	if c.d.finalApprovalFixedTest {
 		testCtx = context.WithValue(c.ctx, finalApprovalTestKey{}, true)
 	}
-	return c.e.fixedTest(testCtx, c.repository, c.r, c.prepare...)
+	return c.e.publishFixedTest(testCtx, c.d, c.repository, c.r, c.prepare...)
 }
 
 // settle records the test and decides it. A failure that is neither
@@ -202,7 +202,7 @@ func (c *testCycle) settle(test TestResult) (TestResult, *intake.State, bool, er
 		firstFailure = fixedTestFailureSummary(test)
 		recorded := fixedTestRecordCount(r)
 		var err error
-		if test, err = e.fixedTest(c.ctx, c.repository, r, c.prepare...); err != nil {
+		if test, err = e.publishFixedTest(c.ctx, c.d, c.repository, r, c.prepare...); err != nil {
 			return test, nil, true, err
 		}
 		markFixedTestRerun(r, recorded, firstFailure)

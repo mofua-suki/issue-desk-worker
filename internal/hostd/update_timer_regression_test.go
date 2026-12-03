@@ -475,3 +475,305 @@ func TestCycleSkipsStagesAfterUpdateFailsDuringSwap(t *testing.T) {
 		t.Fatalf("入れ替えの途中で他の段に進みました: %v", err)
 	}
 }
+
+func assertCycleUpdate(t *testing.T, cycle map[string]any, wantState, wantReason, wantCurrent string, wantTarget, wantSince, wantElapsed any) {
+	t.Helper()
+	got, ok := cycle["update"].(map[string]any)
+	if !ok {
+		t.Fatalf("cycle update missing: %+v", cycle)
+	}
+	if len(got) != 6 {
+		t.Fatalf("update keys = %d (%+v), want 6", len(got), got)
+	}
+	for _, key := range []string{"state", "reason", "current", "target", "since", "elapsedSeconds"} {
+		if _, exists := got[key]; !exists {
+			t.Fatalf("update missing key %q: %+v", key, got)
+		}
+	}
+	var wantElapsedJSON any
+	switch v := wantElapsed.(type) {
+	case nil:
+		wantElapsedJSON = nil
+	case int:
+		wantElapsedJSON = float64(v)
+	case int64:
+		wantElapsedJSON = float64(v)
+	case float64:
+		wantElapsedJSON = v
+	default:
+		t.Fatalf("unsupported wantElapsed type %T", wantElapsed)
+	}
+	if got["state"] != wantState || got["reason"] != wantReason || got["current"] != wantCurrent || got["target"] != wantTarget || got["since"] != wantSince || got["elapsedSeconds"] != wantElapsedJSON {
+		t.Fatalf("update = %+v, want state=%q reason=%q current=%q target=%v since=%v elapsedSeconds=%v", got, wantState, wantReason, wantCurrent, wantTarget, wantSince, wantElapsedJSON)
+	}
+}
+
+func TestNormalCycleReportsDeferral(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		waitMinutes int
+		onSecond    func(*imageSnapshot)
+	}{
+		{
+			name:        "drain_timeout",
+			waitMinutes: 1,
+			onSecond:    func(s *imageSnapshot) { one := 1; s.Heartbeat.Publishing = &one },
+		},
+		{
+			name:        "new_implementation",
+			waitMinutes: 10,
+			onSecond:    func(s *imageSnapshot) { one := 1; s.Heartbeat.Implementing = &one },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUpdateFixture(t)
+			f.Runtime.Config.WaitMinutes = tc.waitMinutes
+			firstAt := f.Now.UTC().Format(time.RFC3339Nano)
+			if err := f.Runtime.Cycle(context.Background()); err != nil || f.Drain == nil || f.Starts != 0 {
+				t.Fatalf("first cycle err=%v drain=%v starts=%d", err, f.Drain, f.Starts)
+			}
+			f.Now = f.Now.Add(2 * time.Minute)
+			f.OnSnapshot = tc.onSecond
+			if err := f.Runtime.Cycle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if f.Drain != nil || f.Starts != 0 || len(f.Reported) != 0 || len(f.Cycles) != 2 {
+				t.Fatalf("drain=%v starts=%d reported=%v cycles=%d", f.Drain, f.Starts, f.Reported, len(f.Cycles))
+			}
+			last := f.Cycles[len(f.Cycles)-1]
+			if last["result"] != "success" {
+				t.Fatalf("result = %v, want success", last["result"])
+			}
+			if _, hasReason := last["reason"]; hasReason {
+				t.Fatalf("deferral cycle has failure reason: %+v", last)
+			}
+			assertCycleUpdate(t, last, "deferred", tc.name, "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 120)
+		})
+	}
+}
+
+func TestNormalCycleReportsWaitReachedAndPinned(t *testing.T) {
+	f := newUpdateFixture(t)
+	f.Target.Kind = "lazy"
+	firstAt := f.Now.UTC().Format(time.RFC3339Nano)
+	f.OnSnapshot = func(s *imageSnapshot) { one := 1; s.Heartbeat.Publishing = &one }
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "lazy_wait", "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 0)
+
+	f.Now = f.Now.Add(time.Minute)
+	f.OnSnapshot = nil
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "heartbeat_wait", "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 60)
+
+	f.Now = f.Now.Add(time.Minute)
+	f.OnSnapshot = func(s *imageSnapshot) { one := 1; s.Heartbeat.Publishing = &one }
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "busy", "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 120)
+
+	f.Now = f.Now.Add(time.Minute)
+	f.OnSnapshot = nil
+	if err := f.Runtime.Cycle(context.Background()); err != nil || f.Starts != 1 {
+		t.Fatalf("swap cycle err=%v starts=%d", err, f.Starts)
+	}
+
+	f.Now = f.Now.Add(time.Minute)
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "reached", "same_version", "bbbbbbbbbbbb", "bbbbbbbbbbbb", nil, nil)
+	var lag *updateLag
+	if err := f.Runtime.load("update-lag.json", &lag); err != nil || lag != nil {
+		t.Fatalf("update-lag.json not cleared: lag=%+v err=%v", lag, err)
+	}
+
+	f.Now = f.Now.Add(time.Minute)
+	f.OnSnapshot = func(s *imageSnapshot) { s.Pin = map[string]any{"tag": "aaaaaaaaaaaa"} }
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "pinned", "pinned", "bbbbbbbbbbbb", "bbbbbbbbbbbb", nil, nil)
+
+	f.Now = f.Now.Add(time.Minute)
+	f.OnSnapshot = func(s *imageSnapshot) { s.Desired = nil }
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasUpdate := f.Cycles[len(f.Cycles)-1]["update"]; hasUpdate {
+		t.Fatalf("no_delivery cycle included update: %+v", f.Cycles[len(f.Cycles)-1])
+	}
+}
+
+func TestNormalCycleDeferralKeepsLagSince(t *testing.T) {
+	f := newUpdateFixture(t)
+	f.Runtime.Config.WaitMinutes = 1
+	firstAt := f.Now.UTC().Format(time.RFC3339Nano)
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "heartbeat_wait", "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 0)
+
+	f.Now = f.Now.Add(2 * time.Minute)
+	f.OnSnapshot = func(s *imageSnapshot) { one := 1; s.Heartbeat.Publishing = &one }
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "deferred", "drain_timeout", "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 120)
+
+	f.Now = f.Now.Add(5 * time.Minute)
+	f.OnSnapshot = nil
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "heartbeat_wait", "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 420)
+
+	f.Now = f.Now.Add(30 * time.Second)
+	secondAt := f.Now.UTC().Format(time.RFC3339Nano)
+	f.Target.Tag = strings.Repeat("c", 12)
+	f.Target.Revision = strings.Repeat("c", 40)
+	f.OnSnapshot = func(s *imageSnapshot) { one := 1; s.Heartbeat.Publishing = &one }
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "busy", "aaaaaaaaaaaa", "cccccccccccc", secondAt, 0)
+}
+
+func TestNormalCycleRetriesReportWithoutUpdateOnOldIntake(t *testing.T) {
+	t.Run("with_update", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		f.RejectUpdate = true
+		if err := f.Runtime.Cycle(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if f.RejectedUpdates != 1 || len(f.Cycles) != 1 {
+			t.Fatalf("rejected=%d cycles=%d", f.RejectedUpdates, len(f.Cycles))
+		}
+		if _, hasUpdate := f.Cycles[0]["update"]; hasUpdate {
+			t.Fatalf("retried cycle still has update: %+v", f.Cycles[0])
+		}
+		if f.Cycles[0]["result"] != "success" {
+			t.Fatalf("result = %v, want success", f.Cycles[0]["result"])
+		}
+	})
+	t.Run("without_update", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		f.OnSnapshot = func(s *imageSnapshot) { s.Desired = nil }
+		f.CycleStatus = 400
+		err := f.Runtime.Cycle(context.Background())
+		var status *apiStatusError
+		if !errors.As(err, &status) || status.Status != 400 {
+			t.Fatalf("err = %v, want 400 apiStatusError", err)
+		}
+		healthPosts := 0
+		for _, ev := range f.Events {
+			if strings.HasSuffix(ev, "hostd-health") {
+				healthPosts++
+			}
+		}
+		if len(f.Cycles) != 0 || healthPosts != 1 {
+			t.Fatalf("cycles=%d healthPosts=%d events=%v", len(f.Cycles), healthPosts, f.Events)
+		}
+	})
+}
+
+func TestNormalCycleClearsLagOnPinnedAndNoDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		onSnapshot func(*imageSnapshot)
+	}{
+		{
+			name:       "pinned",
+			onSnapshot: func(s *imageSnapshot) { s.Pin = map[string]any{"tag": "aaaaaaaaaaaa"} },
+		},
+		{
+			name:       "no_delivery",
+			onSnapshot: func(s *imageSnapshot) { s.Desired = nil },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUpdateFixture(t)
+			if err := f.Runtime.Cycle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			var lag *updateLag
+			if err := f.Runtime.load("update-lag.json", &lag); err != nil || lag == nil {
+				t.Fatalf("update-lag.json not created: lag=%+v err=%v", lag, err)
+			}
+			f.Now = f.Now.Add(time.Minute)
+			f.OnSnapshot = tc.onSnapshot
+			if err := f.Runtime.Cycle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			lag = nil
+			if err := f.Runtime.load("update-lag.json", &lag); err != nil || lag != nil {
+				t.Fatalf("update-lag.json not cleared: lag=%+v err=%v", lag, err)
+			}
+			last := f.Cycles[len(f.Cycles)-1]
+			if tc.name == "pinned" {
+				assertCycleUpdate(t, last, "pinned", "pinned", "aaaaaaaaaaaa", "bbbbbbbbbbbb", nil, nil)
+			} else if _, hasUpdate := last["update"]; hasUpdate {
+				t.Fatalf("no_delivery cycle included update: %+v", last)
+			}
+		})
+	}
+}
+
+func TestNormalCyclePreservesLagWhenClockMovesBackward(t *testing.T) {
+	f := newUpdateFixture(t)
+	firstTime := f.Now
+	firstAt := firstTime.UTC().Format(time.RFC3339Nano)
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "heartbeat_wait", "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 0)
+
+	f.Now = firstTime.Add(-2 * time.Minute)
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "heartbeat_wait", "aaaaaaaaaaaa", "bbbbbbbbbbbb", nil, nil)
+	var lag *updateLag
+	if err := f.Runtime.load("update-lag.json", &lag); err != nil || lag == nil || lag.Target != "bbbbbbbbbbbb" || !lag.Since.Equal(firstTime) {
+		t.Fatalf("update-lag.json overwritten: lag=%+v err=%v want since=%v", lag, err, firstTime)
+	}
+
+	f.Now = firstTime.Add(90 * time.Second)
+	f.OnSnapshot = func(s *imageSnapshot) { one := 1; s.Heartbeat.Publishing = &one }
+	if err := f.Runtime.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertCycleUpdate(t, f.Cycles[len(f.Cycles)-1], "waiting", "busy", "aaaaaaaaaaaa", "bbbbbbbbbbbb", firstAt, 90)
+}
+
+func TestNormalCycleOmitsUpdateWhenDrainReleaseFails(t *testing.T) {
+	f := newUpdateFixture(t)
+	f.Runtime.Config.WaitMinutes = 1
+	firstTime := f.Now
+	if err := f.Runtime.Cycle(context.Background()); err != nil || f.Drain == nil || f.Starts != 0 {
+		t.Fatalf("first cycle err=%v drain=%v starts=%d", err, f.Drain, f.Starts)
+	}
+	f.Now = f.Now.Add(2 * time.Minute)
+	f.OnSnapshot = func(s *imageSnapshot) { one := 1; s.Heartbeat.Publishing = &one }
+	f.DeleteDrainStatus = 503
+	err := f.Runtime.Cycle(context.Background())
+	var status *apiStatusError
+	if !errors.As(err, &status) || status.Status != 503 {
+		t.Fatalf("err = %v, want 503 apiStatusError", err)
+	}
+	if f.Drain == nil || len(f.Cycles) != 2 {
+		t.Fatalf("drain=%v cycles=%d", f.Drain, len(f.Cycles))
+	}
+	last := f.Cycles[len(f.Cycles)-1]
+	if _, hasUpdate := last["update"]; hasUpdate {
+		t.Fatalf("failed drain release cycle included update: %+v", last)
+	}
+	var lag *updateLag
+	if err := f.Runtime.load("update-lag.json", &lag); err != nil || lag == nil || !lag.Since.Equal(firstTime) {
+		t.Fatalf("update-lag.json changed on error: lag=%+v err=%v", lag, err)
+	}
+}

@@ -208,7 +208,7 @@ func (e *Executor) addNativeTestGate(repo string, who map[string]any) {
 	}
 }
 
-// nativeFailureReason exposes only a fixed stage name, never runner diagnostics.
+// nativeFailureReason exposes only a fixed stage name and exit code, never runner diagnostics.
 func nativeFailureReason(message string) string {
 	stages := []struct{ suffix, name string }{
 		{"Flutterの依存関係を取得できません。", "Flutterの依存関係"},
@@ -218,10 +218,32 @@ func nativeFailureReason(message string) string {
 		{"Flutterのテストに失敗しました。", "Flutterのテスト"},
 		{"iPhoneシミュレーター向けのビルドに失敗しました。", "iPhoneシミュレーター向けのビルド"},
 	}
+	name := ""
 	for _, stage := range stages {
 		if strings.HasSuffix(strings.TrimRight(message, "\r\n"), stage.suffix) {
-			return "native testが不合格です（" + stage.name + "）"
+			name = stage.name
+			break
 		}
+	}
+	const prefix = "ネイティブテストが不合格です（終了コード "
+	code := ""
+	if rest, ok := strings.CutPrefix(message, prefix); ok {
+		i := 0
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i++
+		}
+		if i > 0 && strings.HasPrefix(rest[i:], "）") {
+			code = rest[:i]
+		}
+	}
+	if code != "" {
+		if name == "" {
+			name = "段不明"
+		}
+		name += "、終了コード " + code
+	}
+	if name != "" {
+		return "native testが不合格です（" + name + "）"
 	}
 	return "native testが不合格です"
 }

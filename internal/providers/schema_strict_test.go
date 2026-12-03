@@ -127,7 +127,7 @@ func TestReviewValidateRejectsMissingRequiredFields(t *testing.T) {
 		t.Fatalf("旧形式を拒否しました: %v", err)
 	}
 	for _, name := range schema.Required {
-		if name == "recordOnly" || name == "previousFindings" || name == "interrupts" {
+		if name == "recordOnly" || name == "previousFindings" || name == "interrupts" || name == "acceptanceEvidence" || name == "acceptanceUnmet" || name == "acceptanceObservations" {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {

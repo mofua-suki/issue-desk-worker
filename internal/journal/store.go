@@ -52,7 +52,16 @@ type ReviewUsageRecovery struct {
 	PatchHash string `json:"patchHash"`
 }
 
+type FixedTestRun struct {
+	Attempt    int       `json:"attempt"`
+	StartedAt  time.Time `json:"startedAt"`
+	FinishedAt time.Time `json:"finishedAt"`
+	Result     string    `json:"result"`
+	Failures   int       `json:"failures"`
+}
+
 type Record struct {
+	FixedTestRuns                   []FixedTestRun             `json:"fixedTestRuns,omitempty"`
 	StoppedBeforeStart              bool                       `json:"stoppedBeforeStart,omitempty"`
 	NoDiffClose                     *NoDiffClose               `json:"noDiffClose,omitempty"`
 	IntakeMergeRecovery             bool                       `json:"intakeMergeRecovery,omitempty"`

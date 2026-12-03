@@ -146,6 +146,9 @@ func (x *executionRun) reviewStage() stageOutcome {
 		return x.reworkAfterReview(review, repeated)
 	}
 	if len(snapshot.Paths) == 0 {
+		if out := x.checkNoDiffClose(); out.action != stageProceed {
+			return out
+		}
 		if err := x.fence(x.ctx); err != nil {
 			return fail(err)
 		}
@@ -270,6 +273,12 @@ func (x *executionRun) skipReview(snapshot gitwork.Snapshot) stageOutcome {
 	r.ReviewSkipped = true
 	r.AddReviewRound(journal.ReviewRound{Kind: "skipped", Base: snapshot.Base, Head: snapshot.Head})
 	if len(snapshot.Paths) == 0 {
+		if r.ReviewBaseline.Head != snapshot.Head {
+			r.Review = nil
+		}
+		if out := x.checkNoDiffClose(); out.action != stageProceed {
+			return out
+		}
 		if err := x.e.Store.Save(r); err != nil {
 			return fail(err)
 		}

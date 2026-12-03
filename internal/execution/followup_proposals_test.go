@@ -233,11 +233,31 @@ func TestFollowupPreparedNoticeRequiresCurrentLease(t *testing.T) {
 func TestFollowupNoDiffApprovalRecordsMissingPRWithoutBlockingCompletion(t *testing.T) {
 	f := newPipeline(t, "approve")
 	base := f.Executor.Call
+	f.GiteaOverride = func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method == "GET" && req.URL.Path == "/api/v1/repos/owner/project/issues/7" {
+			fmt.Fprint(w, `{"number":7,"title":"Implement feature","body":"受入条件: README.mdがある","state":"open","user":{"login":"issue-desk-intake"}}`)
+			return true
+		}
+		return false
+	}
 	f.Executor.Config.Repositories[0].TestCommand = fixtureShellCommand(f, "true")
 	f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
 		a, err := base(ctx, req)
 		if req.Review {
-			a.JSON = minorReview4553()
+			var review map[string]any
+			if err := json.Unmarshal(minorReview4553(), &review); err != nil {
+				t.Fatal(err)
+			}
+			review["acceptanceEvidence"] = []acceptanceEvidence{{Criterion: "README.mdがある", Evidence: "README.md:1"}}
+			var observations []acceptanceObservation
+			observations = append(observations, acceptanceObservation{Text: review["summary"].(string), Status: "other"})
+			for _, key := range []string{"findings", "improvements", "resolvableUncertainties"} {
+				for _, note := range review[key].([]any) {
+					observations = append(observations, acceptanceObservation{Text: note.(string), Status: "other"})
+				}
+			}
+			review["acceptanceObservations"] = observations
+			a.JSON = encode(review)
 		} else if err := os.Remove(filepath.Join(req.Policy.Tree, "feature.txt")); err != nil {
 			t.Fatal(err)
 		}

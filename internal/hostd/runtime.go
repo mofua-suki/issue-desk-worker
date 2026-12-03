@@ -25,6 +25,11 @@ var envLinePattern = regexp.MustCompile(`^\s*(?:export\s+)?([A-Z_]+)\s*=\s*(.*?)
 
 type cycleFailure struct{ Stage, Reason, Detail string }
 
+type apiConnectionError struct{ err error }
+
+func (e *apiConnectionError) Error() string { return e.err.Error() }
+func (e *apiConnectionError) Unwrap() error { return e.err }
+
 var ErrLocked = errors.New("hostdの周期処理が動いています")
 
 func (e *cycleFailure) Error() string { return "hostdの処理が失敗しました" }
@@ -32,6 +37,7 @@ func (e *cycleFailure) Error() string { return "hostdの処理が失敗しまし
 type Runtime struct {
 	liveStateName string
 	failure       *cycleFailure
+	updateReport  map[string]any
 	Config        Configuration
 	HTTP          *http.Client
 	token         string
@@ -94,7 +100,7 @@ func (r *Runtime) api(ctx context.Context, method, route string, payload, out an
 	}
 	response, err := r.HTTP.Do(req)
 	if err != nil {
-		return cause.New("hostd APIへ接続できません", err)
+		return &apiConnectionError{cause.New("hostd APIへ接続できません", err)}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -102,7 +108,13 @@ func (r *Runtime) api(ctx context.Context, method, route string, payload, out an
 	}
 	if out != nil {
 		data, err := io.ReadAll(io.LimitReader(response.Body, 2<<20+1))
-		if err != nil || len(data) > 2<<20 || json.Unmarshal(data, out) != nil {
+		if len(data) > 2<<20 {
+			return cause.New("hostd応答が不正です", nil)
+		}
+		if err != nil {
+			return &apiConnectionError{cause.New("hostd応答を読めません", err)}
+		}
+		if json.Unmarshal(data, out) != nil {
 			return cause.New("hostd応答が不正です", err)
 		}
 	}
@@ -293,6 +305,7 @@ func (r *Runtime) verifyDigest(ctx context.Context, t Target) (bool, error) {
 
 func (r *Runtime) Cycle(ctx context.Context) (err error) {
 	r.failure = nil
+	r.updateReport = nil
 	id := make([]byte, 16)
 	if _, err = rand.Read(id); err != nil {
 		return err
@@ -322,9 +335,20 @@ func (r *Runtime) Cycle(ctx context.Context) (err error) {
 			cycle["stage"] = r.failure.Stage
 			cycle["detail"] = r.failure.Detail
 		}
+		if r.updateReport != nil {
+			cycle["update"] = r.updateReport
+		}
 		reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		reportErr := r.api(reportCtx, "POST", "hostd-health", map[string]any{"cycle": cycle}, nil)
+		var status *apiStatusError
+		if r.updateReport != nil && errors.As(reportErr, &status) && status.Status == 400 {
+			delete(cycle, "update")
+			fmt.Fprintln(os.Stderr, "hostdの周期報告が400で拒否されたため、updateを除いて送り直します")
+			retryCtx, retryCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer retryCancel()
+			reportErr = r.api(retryCtx, "POST", "hostd-health", map[string]any{"cycle": cycle}, nil)
+		}
 		if err == nil {
 			err = reportErr
 		}

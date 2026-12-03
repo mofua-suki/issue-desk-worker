@@ -64,23 +64,29 @@ func FingerprintEntries(entries []DiffFingerprintEntry) (string, error) {
 // keeps its fingerprint even when base changed the same files. It fails when
 // the merge base is missing or ambiguous; callers then omit the field.
 func DiffFingerprint(ctx context.Context, c Config, dir, base, head string) (string, error) {
+	fingerprint, _, err := DiffFingerprintWithOwnHead(ctx, c, dir, base, head)
+	return fingerprint, err
+}
+
+// DiffFingerprintWithOwnHead returns the fingerprint and the commit used to calculate it.
+func DiffFingerprintWithOwnHead(ctx context.Context, c Config, dir, base, head string) (string, string, error) {
 	if dir == "" || base == "" || strings.HasPrefix(base, "-") || !sha.MatchString(head) {
-		return "", errors.New("差分の指紋の対象が不正です")
+		return "", "", errors.New("差分の指紋の対象が不正です")
 	}
 	head, err := fingerprintOwnHead(ctx, c, dir, base, head)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	bases, err := c.checked(ctx, dir, "merge-base", "--all", base, head)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !sha.MatchString(bases) {
-		return "", errors.New("merge-baseが一意に決まりません")
+		return "", "", errors.New("merge-baseが一意に決まりません")
 	}
 	raw, err := c.checked(ctx, dir, "diff-tree", "-r", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", bases, head, "--")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	fields := strings.Split(raw, "\x00")
 	var entries []DiffFingerprintEntry
@@ -90,18 +96,22 @@ func DiffFingerprint(ctx context.Context, c Config, dir, base, head string) (str
 		}
 		meta := strings.Fields(strings.TrimPrefix(fields[i], ":"))
 		if !strings.HasPrefix(fields[i], ":") || len(meta) != 5 || i+1 >= len(fields) || fields[i+1] == "" {
-			return "", errors.New("差分の一覧を読めません")
+			return "", "", errors.New("差分の一覧を読めません")
 		}
 		e := DiffFingerprintEntry{Path: []byte(fields[i+1]), OldMode: meta[0], NewMode: meta[1]}
 		if e.OldContent, err = fingerprintContent(ctx, c, dir, meta[0], meta[2]); err != nil {
-			return "", err
+			return "", "", err
 		}
 		if e.NewContent, err = fingerprintContent(ctx, c, dir, meta[1], meta[3]); err != nil {
-			return "", err
+			return "", "", err
 		}
 		entries = append(entries, e)
 	}
-	return FingerprintEntries(entries)
+	fingerprint, err := FingerprintEntries(entries)
+	if err != nil {
+		return "", "", err
+	}
+	return fingerprint, head, nil
 }
 
 // fingerprintOwnHead steps back over each merge at head that did nothing but

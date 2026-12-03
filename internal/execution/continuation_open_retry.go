@@ -48,7 +48,7 @@ func (o *continuationOpen) open(config gitwork.Config) (*gitwork.Workspace, erro
 		if err == nil {
 			return workspace, nil, nil
 		}
-		if errors.Is(err, gitwork.ErrMirrorCorrupt) {
+		if gitwork.IsMirrorTerminal(err) {
 			return nil, err, nil
 		}
 	}

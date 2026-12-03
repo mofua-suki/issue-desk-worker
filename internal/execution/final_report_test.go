@@ -495,7 +495,7 @@ func TestPermissionHoldResultLimits(t *testing.T) {
 			e := &Executor{Store: store, API: api}
 			head := strings.Repeat("a", 40)
 			files := []string{".claude/settings.json", "dir/😀\".json"}
-			r := &journal.Record{ID: 1, Epoch: 2, PR: 17, Head: head, Stage: "publish", ExecutionPlanSHA: "plan", Test: encode(TestResult{Passed: true, Observation: map[string]any{"proof": "separate"}}), Result: encode(map[string]any{"status": "completed", "detail": tc.detail})}
+			r := &journal.Record{ID: 1, Epoch: 2, PR: 17, Head: head, Stage: "publish", ExecutionPlanSHA: "plan", Test: passedTestOn(head), Result: encode(map[string]any{"status": "completed", "detail": tc.detail})}
 			secret := "sk-" + strings.Repeat("k", 30)
 			r.ControllerChanges = []json.RawMessage{encode(secret)}
 			if tc.hugeRequired {
@@ -703,5 +703,74 @@ func TestRecoverStopsResendingLeaseLostReport(t *testing.T) {
 	}
 	if reported, _ := store.Load(4); posts["9"] != 1 || !reported.FinalReported {
 		t.Fatalf("new epoch: posts=%v saved=%+v", posts, reported)
+	}
+}
+
+func TestAntigravityFailureReporting(t *testing.T) {
+	for _, mode := range []string{"excerpt", "escaped error", "search limit"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPipeline(t, "approve")
+			root := t.TempDir()
+			tree := filepath.Join(root, "runtime", "tree")
+			if err := os.MkdirAll(tree, 0700); err != nil {
+				t.Fatal(err)
+			}
+			policy := providers.Policy{Root: filepath.Join(root, "runtime"), Tree: tree, TokenFile: filepath.Join(root, "private", "token")}
+			settings := filepath.Join(root, "agy", "settings.json")
+			if err := providers.PrepareAntigravity(settings, policy); err != nil {
+				t.Fatal(err)
+			}
+			secret := strings.Repeat("z", 40)
+			escaped := strings.Repeat(`\u007a`, len(secret))
+			output := []byte(`{"status":"ERROR","error":"` + escaped + `"}`)
+			wants := []string{"keys=error,status", "status=ERROR", "[REDACTED]"}
+			if mode == "excerpt" {
+				var err error
+				output, err = json.Marshal(map[string]any{"status": "SUCCESS", "response": "start " + secret + " " + strings.Repeat(".", 1100) + " end"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wants = []string{"keys=response,status", "status=SUCCESS", "start", "end", "[REDACTED]"}
+			}
+			if mode == "search limit" {
+				var err error
+				output, err = json.Marshal(map[string]any{"status": "SUCCESS", "response": "start " + secret + " " + strings.Repeat(`{"status":"completed"}`, 300) + " end"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wants = []string{"上限に達した", "keys=response,status", "status=SUCCESS", "start", "end", "[REDACTED]"}
+			}
+			exe := filepath.Join(root, "fake-agy")
+			if err := os.WriteFile(exe, []byte("#!/bin/sh\nprintf '%s\\n' '"+string(output)+"'\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+				return providers.Call(ctx, providers.Request{Settings: providers.Settings{Provider: "antigravity", Model: "fixture"}, Policy: policy, Antigravity: exe, AntigravitySettings: settings})
+			}
+			state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+			if err != nil || state.Status != "failed" {
+				t.Fatalf("state=%s err=%v", state.Status, err)
+			}
+			var result map[string]any
+			if err := json.Unmarshal(state.Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			summary, _ := result["summary"].(string)
+			var comments string
+			for _, comment := range f.Comments {
+				body, _ := comment["body"].(string)
+				comments += body
+			}
+			for _, text := range []string{summary, comments} {
+				for _, want := range wants {
+					if !strings.Contains(text, want) {
+						t.Fatalf("missing %s in %s", want, text)
+					}
+				}
+				if strings.Contains(text, secret) || strings.Contains(text, escaped) {
+					t.Fatal("credential leaked")
+				}
+			}
+		})
 	}
 }

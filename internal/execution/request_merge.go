@@ -51,8 +51,6 @@ type requestedMerge struct {
 	observe  func(TestResult)
 	repo     gitea.Repository
 	branch   string
-	// pullRef is the PR's head branch when the request was read.
-	pullRef string
 	// route and who address the merge turn; turnCtx ends with the turn.
 	route   string
 	who     map[string]any
@@ -131,7 +129,7 @@ func (e *Executor) readMergeRequest(ctx context.Context, progress *requestProgre
 		return nil, refusal("変更要求のレビューが残っています"), nil
 	}
 	createApproved := preapprovedByCreate(p, pull.Body)
-	m := &requestedMerge{e: e, ctx: ctx, progress: progress, r: r, p: p, repo: repo, branch: branch, pullRef: pull.Head.Ref, route: mergeTurnRoute(r.Repo), head: pull.Head.SHA, createApproved: createApproved}
+	m := &requestedMerge{e: e, ctx: ctx, progress: progress, r: r, p: p, repo: repo, branch: branch, route: mergeTurnRoute(r.Repo), head: pull.Head.SHA, createApproved: createApproved}
 	m.who = map[string]any{"requestId": r.ID}
 	e.addNativeTestGate(r.Repo, m.who)
 	return m, nil, nil
@@ -164,27 +162,23 @@ func (m *requestedMerge) renew(ctx context.Context) error {
 	return m.turn.renew(ctx)
 }
 
-// prepareCandidate opens the PR branch, checks its snapshot and follows the
+// prepareCandidate opens the PR head, checks its snapshot and follows the
 // default branch into the candidate head.
 func (m *requestedMerge) prepareCandidate() (bool, map[string]any, error) {
 	e, ctx := m.e, m.turnCtx
-	w, err := e.requestMergeWorkspace(ctx, m.r, m.repo.DefaultBranch, m.pullRef)
+	w, err := m.openPullWorkspace()
+	if errors.Is(err, gitwork.ErrPullHeadChanged) {
+		return true, refusal(err.Error()), nil
+	}
 	if err != nil {
 		return true, nil, err
 	}
 	m.w = w
-	head, err := w.Head(ctx)
-	if err != nil {
-		return true, nil, err
-	}
-	if head != m.head {
-		return true, refusal("取得したPRの先頭が依頼時から変わっています"), nil
-	}
 	m.gate = &mergeGate{approved: m.p.ApprovalDelegated && (approvalMentions(m.p.Approval, m.p.Number) || m.createApproved)}
 	if result, err := e.checkMergeSnapshot(ctx, w, m.r.Repo, m.gate); err != nil || result != nil {
 		return true, result, err
 	}
-	if result, err := refuseFastForwardFollow(ctx, w, head); err != nil || result != nil {
+	if result, err := refuseFastForwardFollow(ctx, w, m.head); err != nil || result != nil {
 		return true, result, err
 	}
 	followed, err := w.Follow(ctx)
@@ -338,7 +332,12 @@ func (m *requestedMerge) pushCandidate() (bool, map[string]any, error) {
 	e, ctx, r, p, w := m.e, m.turnCtx, m.r, m.p, m.w
 	pushed := m.candidate != m.head
 	if pushed {
-		out, err := w.Config.Run(ctx, w.Tree, "push", "origin", "HEAD:refs/heads/"+w.Branch)
+		if w.Branch == gitwork.PullHeadRef(p.Number) {
+			return true, refusal("PR参照の先頭に既定ブランチを取り込むには送り手による更新が必要です"), nil
+		}
+		ref := "refs/heads/" + w.Branch
+		// A deleted or moved branch must never be replaced by this candidate.
+		out, err := w.Config.Run(ctx, w.Tree, "push", "--force-with-lease="+ref+":"+m.head, "origin", m.candidate+":"+ref)
 		if err != nil || out.Code != 0 {
 			if ctx.Err() != nil {
 				return true, nil, ctx.Err()

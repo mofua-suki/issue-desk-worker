@@ -48,6 +48,13 @@ func (e *Executor) execute(ctx context.Context, job intake.Job, fence func(conte
 			return intake.State{}, err
 		}
 		if err := e.resetRetryBase(ctx, d, saved); err != nil {
+			if gitwork.IsMirrorTerminal(err) {
+				if fenceErr := fence(ctx); fenceErr != nil {
+					return intake.State{}, fenceErr
+				}
+				trackFailureRecord(ctx, saved)
+				return intake.State{}, err
+			}
 			// Unknown Git failures may be transport failures. Only classify a
 			// known local failure as a hold, preserving retries for the rest.
 			if strings.HasPrefix(err.Error(), "実行したGit操作（") && (transientGitFailure(err) || !strings.Contains(strings.ToLower(err.Error()), "no space left on device")) {
@@ -99,10 +106,21 @@ func (e *Executor) execute(ctx context.Context, job intake.Job, fence func(conte
 		if json.Unmarshal(r.FinalState, &out) != nil {
 			return intake.State{}, prestartError(errors.New("完了記録が不正です"), "完了記録を読み込めません")
 		}
-		if err := boundFinalResult(job.LeaseEpoch, &out); err != nil {
-			return intake.State{}, err
+		if out.Status == "merged" && r.PR == 0 && (r.NoDiffClose != nil || r.ReviewBaseline != nil) {
+			// The issue is open again; an earlier no-diff completion is not a
+			// completion of the reopened request.
+			if err := fence(ctx); err != nil {
+				return intake.State{}, err
+			}
+			rememberReview(r)
+			r.Review, r.ReviewBaseline, r.NoDiffClose = nil, nil, nil
+			r.FinalState, r.FinalReported, r.Stage, r.Session = nil, false, "implement", ""
+		} else {
+			if err := boundFinalResult(job.LeaseEpoch, &out); err != nil {
+				return intake.State{}, err
+			}
+			return out, nil
 		}
-		return out, nil
 	}
 	if r.Branch == "" {
 		r.Branch = fmt.Sprintf("codex/issue-%d-job-%d", d.Issue, d.ID)
@@ -290,6 +308,7 @@ func (e *Executor) carryReportedProgress(d Descriptor, r *journal.Record, reques
 		seedPreviousResults(r, d)
 	}
 	carryReviewCounts(r, d)
+	carryFixedTestRuns(r, d)
 	e.restoreCarriedHeldReview(r, d, requestHash, freshJournal)
 	resumeStoppedStage(r)
 	if reported := field[int](d.View, "reviewHolds"); !retryBaseApplied(d, r) && reported > r.ReviewHolds {
@@ -309,7 +328,32 @@ func (e *Executor) carryReportedProgress(d Descriptor, r *journal.Record, reques
 // closeSatisfiedIssue closes an Issue the default branch already satisfies.
 func (x *executionRun) closeSatisfiedIssue() stageOutcome {
 	e, ctx, d := x.e, x.ctx, x.d
+	if err := x.fence(ctx); err != nil {
+		return fail(err)
+	}
+	if !x.noDiffStillCurrent() {
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
+		if err := x.fence(ctx); err != nil {
+			return fail(err)
+		}
+		return x.holdOrFinish("held", "review_held", "現在の依頼、対象版または受入条件の証跡を確認できません")
+	}
 	if err := x.prepareNoDiffClose(); err != nil {
+		return fail(err)
+	}
+	if !x.noDiffStillCurrent() {
+		x.r.NoDiffClose = nil
+		if err := x.fence(ctx); err != nil {
+			return fail(err)
+		}
+		if err := e.Store.Save(x.r); err != nil {
+			return fail(err)
+		}
+		return x.holdOrFinish("held", "review_held", "待機中に依頼、対象版または受入条件の証跡が変わりました")
+	}
+	if err := x.fence(ctx); err != nil {
 		return fail(err)
 	}
 	if err := e.Gitea.Request(ctx, "PATCH", fmt.Sprintf("/repos/%s/issues/%d", d.Repo, d.Issue), map[string]string{"state": "closed"}, nil); err != nil {

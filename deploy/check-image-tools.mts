@@ -60,6 +60,8 @@ export function checkChromium(): void {
     // コンテナ環境では非 root のユーザー名前空間を利用できない場合があるため、Chromium のサンドボックスを無効にする。
     const output = execFileSync('/usr/lib/chromium/chromium-headless-shell', ['--no-sandbox', '--headless', '--disable-gpu', `--user-data-dir=${dir}`, '--dump-dom', 'about:blank'], { encoding: 'utf8', timeout: 30000 });
     if (!output.includes('<html')) throw Error('Chromium が HTML を出力しませんでした');
+    const fonts = execFileSync('fc-list', [':lang=ja'], { encoding: 'utf8', timeout: 30000 });
+    if (!fonts.trim()) throw Error('日本語フォントがありません');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

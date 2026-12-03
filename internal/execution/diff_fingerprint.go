@@ -14,6 +14,7 @@ import (
 // computed, including a missing or ambiguous merge base.
 func (e *Executor) addDiffFingerprint(ctx context.Context, r *journal.Record, state *intake.State) {
 	state.DiffFingerprint = ""
+	state.DiffOwnHead = ""
 	if r == nil || r.Tree == "" || !gitwork.ValidSHA(state.HeadSHA) {
 		return
 	}
@@ -29,7 +30,8 @@ func (e *Executor) addDiffFingerprint(ctx context.Context, r *journal.Record, st
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	c := e.gitConfig()
-	if fingerprint, err := gitwork.DiffFingerprint(ctx, c, r.Tree, base, state.HeadSHA); err == nil {
+	if fingerprint, ownHead, err := gitwork.DiffFingerprintWithOwnHead(ctx, c, r.Tree, base, state.HeadSHA); err == nil {
 		state.DiffFingerprint = fingerprint
+		state.DiffOwnHead = ownHead
 	}
 }
