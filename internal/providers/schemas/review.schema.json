@@ -17,7 +17,10 @@
     "resolvableUncertainties",
     "recordOnly",
     "previousFindings",
-    "interrupts"
+    "interrupts",
+    "acceptanceEvidence",
+    "acceptanceUnmet",
+    "acceptanceObservations"
   ],
   "properties": {
     "decision": {
@@ -188,6 +191,44 @@
             "type": "string"
           }
         }
+      }
+    },
+    "acceptanceEvidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "criterion",
+          "evidence"
+        ],
+        "properties": {
+          "criterion": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "acceptanceObservations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text", "status", "criterion"],
+        "properties": {
+          "text": {"type": "string"},
+          "status": {"type": "string", "enum": ["unmet", "other", "uncertain"]},
+          "criterion": {"type": "string"}
+        }
+      }
+    },
+    "acceptanceUnmet": {
+      "type": "array",
+      "items": {
+        "type": "string"
       }
     }
   }

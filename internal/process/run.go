@@ -25,7 +25,9 @@ type Options struct {
 }
 type Result struct {
 	// Started reports a successful exec.Cmd.Start, even if execution later fails.
-	Started      bool
+	Started bool
+	// StartedAt is the time at which starting the command was attempted.
+	StartedAt    time.Time
 	Code         int
 	Out          string
 	Err          string
@@ -157,7 +159,7 @@ func run(ctx context.Context, exe string, args []string, options Options, cancel
 		out.line = ""
 	}
 	out.mu.Unlock()
-	result := Result{Started: processStarted, Code: 0, Out: out.buf.String(), Err: stderr.buf.String(), Elapsed: time.Since(started)}
+	result := Result{Started: processStarted, StartedAt: started, Code: 0, Out: out.buf.String(), Err: stderr.buf.String(), Elapsed: time.Since(started)}
 	if cmd.ProcessState != nil {
 		result.Termination = cmd.ProcessState.String()
 		user, system := cmd.ProcessState.UserTime().Milliseconds(), cmd.ProcessState.SystemTime().Milliseconds()

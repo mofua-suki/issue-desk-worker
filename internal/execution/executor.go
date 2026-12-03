@@ -42,6 +42,8 @@ type Executor struct {
 	mergeReadWait  func(context.Context, time.Duration) error
 	mergeReadNow   func() time.Time
 	browserTools   func() (string, string)
+	// Revision is the running Worker commit, written into failure records.
+	Revision string
 }
 
 func New(ctx context.Context, config Configuration, api *intake.Client) (*Executor, error) {

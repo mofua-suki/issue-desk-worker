@@ -3,12 +3,16 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"issue-desk-worker/internal/atomicfile"
 	"issue-desk-worker/internal/jobspec"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	_ "unsafe"
 
 	"issue-desk-worker/internal/gitwork"
 	"issue-desk-worker/internal/journal"
@@ -262,5 +266,158 @@ func TestImplementationRejectsUnconsumedClaudeStaged(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(saved.Tree, ".claude-staged", "pending"))
 	if err != nil || string(data) != "preserve" {
 		t.Fatalf("pending work lost: %q %v", data, err)
+	}
+}
+
+func TestAntigravityAutomaticPreparation(t *testing.T) {
+	for _, review := range []bool{false, true} {
+		for _, initial := range []string{`{"custom":"keep"}`, `{"custom":"keep","allowNonWorkspaceAccess":true,"enableTerminalSandbox":false,"useG1Credits":true}`} {
+			f := antigravityPipeline(t, false)
+			f.Executor.Config.Review.Provider = "antigravity"
+			file := f.Executor.Config.Antigravity.SettingsFile
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte(initial), 0600); err != nil {
+				t.Fatal(err)
+			}
+			auth := filepath.Join(filepath.Dir(file), "antigravity-oauth-token")
+			if err := os.WriteFile(auth, []byte("synthetic-auth"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cli := filepath.Join(f.root, "fake-agy")
+			if err := os.WriteFile(cli, []byte("#!/bin/sh\nfor last do :; done\nif [ \"$last\" = --version ]; then echo 1.2.9; exit; fi\nprintf invoked > \"$0.marker\"\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\",\"structured_output\":{\"decision\":\"approve\",\"summary\":\"ok\",\"breaking\":false,\"tooLarge\":false,\"findings\":[],\"findingKinds\":[],\"findingSeverities\":[],\"findingSpecs\":[],\"followups\":[],\"improvements\":[],\"postMergeChecks\":[],\"userJudgments\":[],\"resolvableUncertainties\":[]}}}'\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(f.Executor.Config.RuntimeDir, "workspaces", ".review", "1"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			patch := filepath.Join(f.Executor.Config.RuntimeDir, "workspaces", ".review", "1", "diff.patch")
+			if err := os.WriteFile(patch, []byte("+fixture\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			f.Executor.Call = func(_ context.Context, req providers.Request) (providers.Answer, error) {
+				calls++
+				raw, err := os.ReadFile(req.AntigravitySettings)
+				var cfg map[string]any
+				if err != nil || json.Unmarshal(raw, &cfg) != nil || cfg["custom"] != "keep" || cfg["allowNonWorkspaceAccess"] != false || cfg["enableTerminalSandbox"] != true || cfg["useG1Credits"] != false {
+					t.Fatalf("unprepared settings: %s %v", raw, err)
+				}
+				if req.Review {
+					return syntheticAntigravityReview(context.Background(), req, syntheticReviewSandbox{Launcher: cli, Binary: cli}, filepath.Dir(file))
+				}
+				if !req.Review {
+					// The production provider checks protections before attempting the CLI.
+					req.Antigravity = cli
+					_, err = providers.Call(context.Background(), req)
+					if _, markerErr := os.Stat(cli + ".marker"); markerErr != nil {
+						t.Fatalf("provider check: %v", err)
+					}
+				}
+				return providers.Answer{}, nil
+			}
+			d := Descriptor{Descriptor: jobspec.Descriptor{ID: 1, Repo: "owner/project", Issue: 7, Provider: "antigravity"}}
+			r := &journal.Record{ID: 1, Repo: d.Repo, Issue: d.Issue, Provider: "antigravity", Tree: f.root, Runs: 1}
+			if _, err := f.Executor.callAIOnce(context.Background(), d, r, "test", review, []string{patch}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(cli + ".marker"); err != nil {
+				t.Fatalf("CLI not invoked: %v", err)
+			}
+			data, err := os.ReadFile(auth)
+			if err != nil || string(data) != "synthetic-auth" || calls != 1 {
+				t.Fatalf("auth=%q calls=%d err=%v", data, calls, err)
+			}
+		}
+	}
+}
+
+func TestAntigravityPreparationFailure(t *testing.T) {
+	for _, review := range []bool{false, true} {
+		f := antigravityPipeline(t, false)
+		f.Executor.Config.Review.Provider = "antigravity"
+		file := f.Executor.Config.Antigravity.SettingsFile
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("invalid json"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		f.Executor.Call = func(context.Context, providers.Request) (providers.Answer, error) {
+			calls++
+			return providers.Answer{}, nil
+		}
+		d := Descriptor{Descriptor: jobspec.Descriptor{ID: 1, Repo: "owner/project", Issue: 7, Provider: "antigravity"}}
+		r := &journal.Record{ID: 1, Repo: d.Repo, Issue: d.Issue, Provider: "antigravity", Tree: f.root, Runs: 1}
+		_, err := f.Executor.callAIOnce(context.Background(), d, r, "test", review, nil)
+		if err == nil || !strings.Contains(err.Error(), "JSON") || calls != 0 {
+			t.Fatalf("err=%v calls=%d", err, calls)
+		}
+	}
+}
+
+// The test-only bridge uses the same sandbox layout to exercise the real review runner
+// without exposing a configurable launcher in production.
+//
+//go:linkname syntheticAntigravityReview issue-desk-worker/internal/providers.runAntigravityReview
+func syntheticAntigravityReview(context.Context, providers.Request, syntheticReviewSandbox, string) (providers.Answer, error)
+
+type syntheticReviewSandbox struct {
+	Launcher, Binary string
+	ProfileArgs      []string
+}
+
+func TestAntigravityPreparationSaveFailure(t *testing.T) {
+	for _, review := range []bool{false, true} {
+		t.Run(map[bool]string{false: "implementation", true: "review"}[review], func(t *testing.T) {
+			f := antigravityPipeline(t, false)
+			f.Executor.Config.Review.Provider = "antigravity"
+			// Leave room for /s but not for atomicfile's longer temporary name.
+			dir := f.root
+			for len(dir) < 4080 {
+				n := 4080 - len(dir) - 1
+				if n > 200 {
+					n = 200
+				}
+				dir = filepath.Join(dir, strings.Repeat("d", n))
+			}
+			file := filepath.Join(dir, "s")
+			f.Executor.Config.Antigravity.SettingsFile = file
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte(`{"custom":"keep"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cli := filepath.Join(f.root, "fake-agy")
+			if err := os.WriteFile(cli, []byte("#!/bin/sh\ntouch \"$0.marker\"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+				calls++
+				req.Antigravity = cli
+				return providers.Call(ctx, req)
+			}
+			d := Descriptor{Descriptor: jobspec.Descriptor{ID: 1, Repo: "owner/project", Issue: 7, Provider: "antigravity"}}
+			r := &journal.Record{ID: 1, Repo: d.Repo, Issue: d.Issue, Provider: "antigravity", Tree: f.root, Runs: 1}
+			_, err := f.Executor.callAIOnce(context.Background(), d, r, "test", review, nil)
+			var saveErr *atomicfile.Error
+			if !errors.As(err, &saveErr) || saveErr.Stage != atomicfile.StageCreate || !errors.Is(err, syscall.ENAMETOOLONG) {
+				t.Fatalf("save failure reason: %v", err)
+			}
+			if calls != 0 {
+				t.Fatalf("provider called after save failure: %d", calls)
+			}
+			if _, err := os.Stat(cli + ".marker"); !os.IsNotExist(err) {
+				t.Fatalf("CLI started: %v", err)
+			}
+			data, err := os.ReadFile(file)
+			if err != nil || string(data) != `{"custom":"keep"}` {
+				t.Fatalf("settings changed: %s %v", data, err)
+			}
+		})
 	}
 }

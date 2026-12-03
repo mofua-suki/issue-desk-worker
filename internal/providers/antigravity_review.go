@@ -108,8 +108,7 @@ func runAntigravityReview(ctx context.Context, r Request, box agyReviewSandbox, 
 		return Answer{}, err
 	}
 
-	rules = append(rules, "Read", "Glob", "Grep", "Edit", "Write", "WebFetch", "WebSearch", "Agent", "Task",
-		"read_file(*)", "write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "read_url(*)", "execute_url(*)")
+	rules = append(rules, "read_file(*)", "write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "read_url(*)", "execute_url(*)")
 	raw, err := json.Marshal(map[string]any{
 		"allowNonWorkspaceAccess": false, "enableTerminalSandbox": true, "useG1Credits": false,
 		"toolPermission": "strict", "trustedWorkspaces": []string{agyReviewProject},

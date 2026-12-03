@@ -24,14 +24,14 @@ func PrepareAntigravity(file string, p Policy) error {
 	}
 	folders := append(protected(p), filepath.Dir(file), "/data/agy")
 	root := filepath.Join(p.Root, "workspaces")
-	deny := []string{"RunCommand", "Bash"}
+	deny := []string{"command(*)"}
 	for _, folder := range folders {
 		folder = filepath.Clean(folder)
 		if root == folder || strings.HasPrefix(root, folder+string(filepath.Separator)) {
 			return errors.New("Antigravity保護設定が作業領域を覆っています")
 		}
-		for _, tool := range []string{"Read", "Edit", "Write"} {
-			deny = append(deny, tool+"("+filepath.ToSlash(folder)+"/**)")
+		for _, tool := range []string{"read_file", "write_file"} {
+			deny = append(deny, tool+"("+filepath.ToSlash(folder)+")")
 		}
 	}
 	cfg["permissions"] = map[string]any{"deny": deny}

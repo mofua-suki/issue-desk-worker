@@ -27,7 +27,7 @@ func OpenPreservedRetry(ctx context.Context, c Config, repo, base, branch string
 	if _, err := RetryWorkspaceExists(c, repo, id, generation, RetryTree(c, repo, id, generation)); err != nil {
 		return nil, err
 	}
-	return open(ctx, c, repo, base, branch, fmt.Sprintf("job-%d-retry-%d", id, generation), false)
+	return open(ctx, c, repo, base, branch, fmt.Sprintf("job-%d-retry-%d", id, generation))
 }
 
 // PreparePreservedRetry checks the destination without altering any existing tree.

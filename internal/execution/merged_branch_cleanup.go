@@ -28,7 +28,7 @@ func branchRoute(repo, branch string) string {
 // ref, so every failure is logged and ignored and the saved result never changes.
 // Issue branches are left to the job's workspace cleanup.
 func (e *Executor) deleteMergedBranch(ctx context.Context, repo string, number int64, branch string) {
-	if strings.HasPrefix(branch, "codex/issue-") {
+	if strings.HasPrefix(branch, "codex/issue-") || branch == gitwork.PullHeadRef(number) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, mergedBranchCleanupTimeout)

@@ -34,11 +34,14 @@ func (e *Executor) closeTimeline(ctx context.Context, d Descriptor) ([]closeTime
 	return events, err
 }
 
-func (e *Executor) validNoDiffEvidence(r *journal.Record, d Descriptor, requestHash string) bool {
+func (e *Executor) validNoDiffEvidence(ctx context.Context, r *journal.Record, d Descriptor, requestHash, body string) bool {
 	if r == nil || r.ID != d.ID || r.Repo != d.Repo || r.Issue != d.Issue || r.Generation != d.Generation || r.PR != 0 || !gitwork.ValidSHA(r.Head) || !gitwork.ValidSHA(r.Base) {
 		return false
 	}
 	if !reviewBaselineMatches(r, d, requestHash) || r.ReviewBaseline.Head != r.Head || r.ReviewBaseline.Decision != "approved" {
+		return false
+	}
+	if len(e.noDiffProblems(ctx, d, r, r.ReviewBaseline.Review, body)) != 0 {
 		return false
 	}
 	data, ok := loadReviewBaseline(e.Config.RuntimeDir, r)
@@ -56,7 +59,7 @@ func (x *executionRun) prepareNoDiffClose() error {
 		return err
 	}
 	account := e.Config.Assignments.WorkerAccounts[e.Config.Host]
-	if account != "" && e.validNoDiffEvidence(r, x.d, x.requestHash) {
+	if account != "" && e.validNoDiffEvidence(x.ctx, r, x.d, x.requestHash, x.issue.Body) {
 		events, err := e.closeTimeline(x.ctx, x.d)
 		if err == nil {
 			var max int64
@@ -83,11 +86,20 @@ func (e *Executor) resumeNoDiffClose(ctx context.Context, job intake.Job, d Desc
 	}
 	c := r.NoDiffClose
 	account := e.Config.Assignments.WorkerAccounts[e.Config.Host]
-	if account == "" || account != c.Account || c.TargetBase != info.DefaultBranch || c.Head != r.Head || c.Base != r.Base || c.RequestHash != reviewRequestHash(d, issue.Title, issue.Body) || !e.validNoDiffEvidence(r, d, c.RequestHash) {
+	if account == "" || account != c.Account || c.TargetBase != info.DefaultBranch || c.Head != r.Head || c.Base != r.Base || c.RequestHash != reviewRequestHash(d, issue.Title, issue.Body) || !e.validNoDiffEvidence(ctx, r, d, c.RequestHash, issue.Body) {
 		return intake.State{}, false, nil
 	}
 	if err := fence(ctx); err != nil {
 		return intake.State{}, true, err
+	}
+	if head, err := e.testHead(ctx, r); err != nil || head != r.Head || !e.noDiffSameTree(ctx, r) {
+		return intake.State{}, false, nil
+	}
+	if !e.noDiffTargetMatches(ctx, d.Repo, info.DefaultBranch, r.Base) {
+		return intake.State{}, false, nil
+	}
+	if !e.noDiffAdmissionCurrent(ctx, d, r, issue.Title, issue.Body, c.RequestHash, r.ReviewBaseline.Review, job.LeaseEpoch) {
+		return intake.State{}, false, nil
 	}
 	events, err := e.closeTimeline(ctx, d)
 	if err != nil {
@@ -114,6 +126,19 @@ func (e *Executor) resumeNoDiffClose(ctx context.Context, job intake.Job, d Desc
 		if event.ID > closeID && event.Type == "reopen" {
 			return intake.State{}, false, nil
 		}
+	}
+	if err := fence(ctx); err != nil {
+		return intake.State{}, true, err
+	}
+	latestIssue, err := e.Gitea.Issue(ctx, d.Repo, d.Issue)
+	if err != nil || latestIssue.State != "closed" || hasJSON(latestIssue.PullRequest) || reviewRequestHash(d, latestIssue.Title, latestIssue.Body) != c.RequestHash || !e.noDiffTargetMatches(ctx, d.Repo, info.DefaultBranch, r.Base) || !e.noDiffAdmissionCurrent(ctx, d, r, latestIssue.Title, latestIssue.Body, c.RequestHash, r.ReviewBaseline.Review, job.LeaseEpoch) {
+		if err := ctx.Err(); err != nil {
+			return intake.State{}, true, err
+		}
+		if err := fence(ctx); err != nil {
+			return intake.State{}, true, err
+		}
+		return intake.State{}, false, nil
 	}
 	if err := fence(ctx); err != nil {
 		return intake.State{}, true, err

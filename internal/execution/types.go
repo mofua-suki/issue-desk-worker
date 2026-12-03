@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"issue-desk-worker/internal/jobspec"
 	"strings"
+	"time"
 
 	"issue-desk-worker/internal/journal"
 )
@@ -38,24 +39,39 @@ type reviewInterrupt struct {
 	Reason string `json:"reason"`
 }
 
+type acceptanceEvidence struct {
+	Criterion string `json:"criterion"`
+	Evidence  string `json:"evidence"`
+}
+
+type acceptanceObservation struct {
+	Text      string `json:"text"`
+	Status    string `json:"status"`
+	Criterion string `json:"criterion"`
+}
+
 type Review struct {
-	PreviousFindings        []previousFindingLink  `json:"previousFindings,omitempty"`
-	Decision                string                 `json:"decision"`
-	Summary                 string                 `json:"summary"`
-	Breaking                bool                   `json:"breaking"`
-	TooLarge                bool                   `json:"tooLarge"`
-	Followups               []string               `json:"followups,omitempty"`
-	Findings                []string               `json:"findings"`
-	Kinds                   []string               `json:"findingKinds"`
-	Severities              []string               `json:"findingSeverities"`
-	Uncertainties           []string               `json:"uncertainties,omitempty"`
-	UserJudgments           []string               `json:"userJudgments"`
-	ResolvableUncertainties []string               `json:"resolvableUncertainties"`
-	Improvements            []string               `json:"improvements,omitempty"`
-	Interrupts              []reviewInterrupt      `json:"interrupts,omitempty"`
-	RecordOnly              []string               `json:"recordOnly,omitempty"`
-	FindingSpecs            []reviewFindingSpec    `json:"findingSpecs,omitempty"`
-	ImprovementSpecs        []followupProposalItem `json:"improvementSpecs,omitempty"`
+	CurrentReviewNotes      *[]string               `json:"currentReviewNotes,omitempty"`
+	AcceptanceObservations  []acceptanceObservation `json:"acceptanceObservations,omitempty"`
+	AcceptanceEvidence      []acceptanceEvidence    `json:"acceptanceEvidence,omitempty"`
+	AcceptanceUnmet         []string                `json:"acceptanceUnmet,omitempty"`
+	PreviousFindings        []previousFindingLink   `json:"previousFindings,omitempty"`
+	Decision                string                  `json:"decision"`
+	Summary                 string                  `json:"summary"`
+	Breaking                bool                    `json:"breaking"`
+	TooLarge                bool                    `json:"tooLarge"`
+	Followups               []string                `json:"followups,omitempty"`
+	Findings                []string                `json:"findings"`
+	Kinds                   []string                `json:"findingKinds"`
+	Severities              []string                `json:"findingSeverities"`
+	Uncertainties           []string                `json:"uncertainties,omitempty"`
+	UserJudgments           []string                `json:"userJudgments"`
+	ResolvableUncertainties []string                `json:"resolvableUncertainties"`
+	Improvements            []string                `json:"improvements,omitempty"`
+	Interrupts              []reviewInterrupt       `json:"interrupts,omitempty"`
+	RecordOnly              []string                `json:"recordOnly,omitempty"`
+	FindingSpecs            []reviewFindingSpec     `json:"findingSpecs,omitempty"`
+	ImprovementSpecs        []followupProposalItem  `json:"improvementSpecs,omitempty"`
 	// Worker-owned metadata, carried by the existing saved-review JSON.
 	ReviewedHead             string                   `json:"reviewedHead,omitempty"`
 	ReviewedGeneration       *int                     `json:"reviewedGeneration,omitempty"`
@@ -77,7 +93,11 @@ type TestResult struct {
 	// outputLimit is true when this run was stopped because its output exceeded the limit.
 	outputLimit bool
 	// staticFailure is true when only a build or static check failed and no test did.
-	staticFailure bool
+	staticFailure             bool
+	attemptEnvironmentFailure bool
+	attemptStarted            bool
+	attemptStartedAt          time.Time
+	attemptFinishedAt         time.Time
 
 	Unavailable bool           `json:"unavailable,omitempty"`
 	Passed      bool           `json:"passed"`

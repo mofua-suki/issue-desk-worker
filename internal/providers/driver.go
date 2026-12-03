@@ -156,7 +156,7 @@ func Call(ctx context.Context, r Request) (answer Answer, callErr error) {
 		}
 	}
 	if r.Settings.Provider == "antigravity" {
-		answerData, err = decodeAntigravity(result.Out, &answer)
+		answerData, err = decodeAntigravity(ctx, result.Out, &answer, r.APIKey)
 		if err != nil {
 			return answer, err
 		}
@@ -249,6 +249,9 @@ func commandFor(r Request, schema, output string) (callCommand, error) {
 		if c.exe == "" {
 			return c, errors.New("Claudeが設定されていません")
 		}
+		if !r.Review && !r.Policy.ReadOnly && filepath.IsAbs(r.Policy.Tree) && claudeTreeProtected(r.Policy) {
+			return c, errors.New("Claudeの保護設定が作業ツリーを覆っています")
+		}
 		tools := "Read,Edit,Write,Glob,Grep"
 		if r.Review || r.Policy.ReadOnly {
 			tools = "Read,Glob,Grep"
@@ -278,7 +281,7 @@ func commandFor(r Request, schema, output string) (callCommand, error) {
 			return c, err
 		}
 		c.exe = r.Antigravity
-		c.args = []string{"-p", r.Prompt + "\n回答契約(JSON): " + string(Schema(false)), "--model", r.Settings.Model, "--mode", "accept-edits", "--output-format", "json"}
+		c.args = []string{"-p", r.Prompt + "\n回答契約(JSON): " + string(Schema(false)) + "\n最後の応答は回答契約のJSONだけにしてください。", "--model", r.Settings.Model, "--mode", "accept-edits", "--output-format", "json"}
 		if c.session != "" {
 			c.args = append(c.args, "--conversation", c.session)
 		}
@@ -516,12 +519,12 @@ func antigravityConfig(r Request) ([]any, error) {
 			have[value] = true
 		}
 	}
-	if !have["RunCommand"] || !have["Bash"] {
+	if !have["command(*)"] {
 		return nil, errors.New("Antigravityのシェル拒否設定がありません")
 	}
-	for _, dir := range protected(r.Policy) {
-		for _, tool := range []string{"Read", "Edit", "Write"} {
-			if !have[tool+"("+filepath.ToSlash(dir)+"/**)"] && !have[tool+"(/"+filepath.ToSlash(dir)+"/**)"] {
+	for _, dir := range append(protected(r.Policy), filepath.Dir(r.AntigravitySettings), "/data/agy") {
+		for _, tool := range []string{"read_file", "write_file"} {
+			if !have[tool+"("+filepath.ToSlash(filepath.Clean(dir))+")"] {
 				return nil, errors.New("Antigravityの資格情報保護が不足しています")
 			}
 		}

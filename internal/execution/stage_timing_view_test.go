@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,6 +54,46 @@ func TestFixedTestTimingPersistence(t *testing.T) {
 	}
 	if r.Timing.FixedTestCount != 2 || r.Timing.FixedTests[0].Passed || !r.Timing.FixedTests[1].Passed {
 		t.Fatalf("timing=%+v", r.Timing)
+	}
+}
+
+func TestFixedTestTimingIncludesBrowserProbe(t *testing.T) {
+	f, r := attemptFixture(t)
+	r.Repo = "mofua-suki/issue-desk-intake"
+	r.StartStageTiming(r.Generation, r.Epoch)
+	probe := filepath.Join(r.Tree, "chromium")
+	if err := os.WriteFile(probe, []byte("#!/bin/sh\nsleep 0.3\ndate +%s%N > probe-end\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.Executor.browserTools = func() (string, string) { return "/bin/sh", probe }
+	result, err := f.Executor.fixedTest(context.Background(), Repository{TestCommand: []string{"/bin/sh", "-c", "date +%s%N > test-start"}, TestTimeoutSeconds: 10}, r)
+	if err != nil || !result.Passed {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	readTime := func(name string) time.Time {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(r.Tree, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ns, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return time.Unix(0, ns)
+	}
+	probeEnd := readTime("probe-end")
+	testStart := readTime("test-start")
+	runs := sentAttempts(t, f, r)
+	if len(runs) != 1 || runs[0].StartedAt.Before(probeEnd) || runs[0].StartedAt.After(testStart) {
+		t.Fatalf("probe end=%v test start=%v runs=%+v", probeEnd, testStart, runs)
+	}
+	saved, err := f.Executor.Store.Load(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Timing.FixedTests) != 1 || saved.Timing.FixedTests[0].ElapsedMS == nil || *saved.Timing.FixedTests[0].ElapsedMS != result.ElapsedMS || result.ElapsedMS < 300 {
+		t.Fatalf("result=%+v timing=%+v", result, saved.Timing.FixedTests)
 	}
 }
 

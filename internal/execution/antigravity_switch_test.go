@@ -22,6 +22,8 @@ func antigravityPipeline(t *testing.T, admission ...bool) *pipelineFixture {
 	if err := json.Unmarshal([]byte(`{"antigravity":{"command":"fixture","settingsFile":"fixture","model":"fixture"}}`), &f.Executor.Config.Fleet); err != nil {
 		t.Fatal(err)
 	}
+	f.Executor.Config.Antigravity.SettingsFile = filepath.Join(f.root, "agy", "settings.json")
+	f.Executor.Config.WorkerTokenFile = filepath.Join(f.root, "private", "worker-token")
 	var d Descriptor
 	_ = json.Unmarshal(f.Job.Raw, &d)
 	d.Provider = "antigravity"

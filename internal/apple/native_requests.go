@@ -301,7 +301,10 @@ func (a *Runner) execute(ctx context.Context, repo string, target nativetest.Tar
 	out, err := a.runSandbox(ctx, dir, policy.TestCommand, time.Duration(timeout)*time.Second, policy)
 	result.Status = "failed"
 	result.Message = "ネイティブテストが不合格です"
-	if detail := a.diagnostic(out, err); detail != "" {
+	if err == nil && out.Started && !out.Interrupted && out.Code != 0 {
+		result.Message += fmt.Sprintf("（終了コード %d）", out.Code)
+	}
+	if detail := a.nativeDiagnostic(out, err); detail != "" {
 		result.Message += ": " + detail
 	}
 	if ctx.Err() != nil || out.Interrupted {

@@ -241,7 +241,7 @@ func (e *Executor) followedTest(ctx, parent context.Context, d Descriptor, repo 
 	if err := e.checkpoint(ctx, d, r, "test"); err != nil {
 		return nil, err
 	}
-	result, err := e.fixedTest(ctx, repo, r, e.testTargetPreparer(ctx, w, r, title, fence))
+	result, err := e.publishFixedTest(ctx, d, repo, r, e.testTargetPreparer(ctx, w, r, title, fence))
 	if err != nil {
 		return nil, err
 	}

@@ -154,6 +154,9 @@ func TestReview4553ApprovesAndPreservesSpecsAcrossNormalization(t *testing.T) {
 	raw["recordOnly"] = json.RawMessage(`[]`)
 	raw["previousFindings"] = json.RawMessage(`[]`)
 	raw["interrupts"] = json.RawMessage(`[]`)
+	raw["acceptanceEvidence"] = json.RawMessage(`[]`)
+	raw["acceptanceUnmet"] = json.RawMessage(`[]`)
+	raw["acceptanceObservations"] = json.RawMessage(`[]`)
 	for _, key := range schema.Required {
 		if raw[key] == nil {
 			t.Fatalf("shipped schema field missing: %s", key)

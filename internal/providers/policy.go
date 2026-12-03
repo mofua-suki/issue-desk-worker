@@ -293,5 +293,26 @@ func (p Policy) ClaudeSettings() string {
 	for _, tool := range []string{"Read", "Edit", "Write"} {
 		deny = append(deny, tool+"(/"+filepath.ToSlash(filepath.Join(p.Tree, ".git"))+"/**)")
 	}
-	return quoted(map[string]any{"permissions": map[string]any{"deny": deny}})
+	permissions := map[string]any{"deny": deny}
+	// dontAsk denies every edit no allow rule approves, so an implementation
+	// may edit its own work tree. Edit rules cover Write too, and the deny
+	// rules above still take precedence.
+	if tree := filepath.Clean(p.Tree); !p.ReadOnly && filepath.IsAbs(p.Tree) && filepath.Dir(tree) != tree {
+		permissions["allow"] = []string{"Edit(/" + filepath.ToSlash(tree) + "/**)"}
+	}
+	return quoted(map[string]any{"permissions": permissions})
+}
+
+// claudeTreeProtected reports whether a protected folder covers the work tree.
+// Its deny rules would then outrank the tree's allow rule, so the
+// implementation could not edit anything.
+func claudeTreeProtected(p Policy) bool {
+	tree := filepath.Clean(p.Tree)
+	for _, dir := range protected(p) {
+		dir = filepath.Clean(dir)
+		if tree == dir || strings.HasPrefix(tree, dir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }

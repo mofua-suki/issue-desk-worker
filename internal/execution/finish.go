@@ -55,6 +55,9 @@ func (e *Executor) checkpoint(ctx context.Context, d Descriptor, r *journal.Reco
 // addRecordView adds the fields every state the record reports carries in its
 // view, for both a checkpoint and the final state.
 func (e *Executor) addRecordView(view map[string]any, r *journal.Record, stage string) {
+	if len(r.FixedTestRuns) > 0 {
+		view["fixedTestRuns"] = r.FixedTestRuns
+	}
 	view["reviewHolds"] = r.ReviewHolds
 	view["reviewHoldHead"] = r.ReviewHead
 	workerView := workerExecutionView(r, stage)
@@ -70,7 +73,7 @@ func recordState(r *journal.Record, status, reason, head string, view map[string
 	if r.ExecutionPlanSHA != "" && !r.IntakeMergeRecovery {
 		var measured TestResult
 		_, continuationHold := view["continuationHead"]
-		if !(status == "held" && continuationHold) && json.Unmarshal(r.Test, &measured) == nil && measured.Passed && measured.Observation != nil {
+		if !(status == "held" && continuationHold) && json.Unmarshal(r.Test, &measured) == nil && measured.Passed && measured.Observation != nil && testBoundToHead(measured, status, head, view) {
 			state.ControllerTest = encode(map[string]any{"planSHA": r.ExecutionPlanSHA, "test": json.RawMessage(r.Test)})
 		}
 		if hasJSON(r.ExecutionReport) {
@@ -88,6 +91,25 @@ func recordState(r *journal.Record, status, reason, head string, view map[string
 		state.PR = &r.PR
 	}
 	return state
+}
+
+// testBoundToHead reports whether the decoded passing test was observed on the
+// head this state reports, read from the fields intake checks: the cause
+// observation's sha and diagnostic.head. A merged report or a held one whose
+// code is merged keeps the old rule, because intake binds those through the PR.
+// Any other status with a test from another head would be refused with 409
+// execution_test_invalid, rejecting the whole report. An empty head never
+// matches: such a state names no version the test could be bound to.
+func testBoundToHead(measured TestResult, status, head string, view map[string]any) bool {
+	if status == "merged" || status == "held" && view["codeMerged"] == true {
+		return true
+	}
+	observed, _ := measured.Observation["sha"].(string)
+	if measured.Diagnostic == nil {
+		return false
+	}
+	diagnosed, _ := measured.Diagnostic.Head.(string)
+	return observed != "" && diagnosed != "" && observed == head && diagnosed == head
 }
 
 // transferReport validates the two fields together before they can reach intake.

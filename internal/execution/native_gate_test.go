@@ -76,6 +76,9 @@ func TestNativeGateRequiresPublishedExactPassingResult(t *testing.T) {
 		"failure-build":        {"iPhoneシミュレーター向けのビルドに失敗しました。", "iPhoneシミュレーター向けのビルド"},
 		"failure-unknown":      {"未知の失敗", ""},
 		"failure-not-suffix":   {"Flutterのテストに失敗しました。 trailing", ""},
+		"failure-code":         {"ネイティブテストが不合格です（終了コード 3）: 任意の診断", "段不明、終了コード 3"},
+		"failure-code-stage":   {"ネイティブテストが不合格です（終了コード 12）: 任意の診断: Flutterのテストに失敗しました。", "Flutterのテスト、終了コード 12"},
+		"failure-invalid-code": {"ネイティブテストが不合格です（終了コード 3secret）: 任意の診断", ""},
 	}
 	scenarios := []string{"passed", "head-mismatch", "base-mismatch", "tree-mismatch", "multiple-mismatch", "failed", "unrunnable", "interrupted", "unknown", "expired", "missing-result", "unpublished", "policy-change", "lease-lost", "ambiguous-submit", "already-created"}
 	for name := range failureCases {
@@ -104,7 +107,10 @@ func TestNativeGateRequiresPublishedExactPassingResult(t *testing.T) {
 			}
 			if failure, ok := failureCases[scenario]; ok {
 				result.Status = "failed"
-				result.Message = "private body /secret/path token=credential: " + failure.message + "\n"
+				result.Message = failure.message + "\n"
+				if !strings.HasPrefix(failure.message, "ネイティブテストが不合格です") {
+					result.Message = "private body /secret/path token=credential: " + result.Message
+				}
 			}
 			created, cancelled, reads := 0, 0, 0
 			id := nativeID("owner/project", target, c.Version, c.Host)

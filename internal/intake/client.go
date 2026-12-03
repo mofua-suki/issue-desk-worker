@@ -369,7 +369,9 @@ type State struct {
 	HeadSHA          string          `json:"headSha,omitempty"`
 	// DiffFingerprint is sent only with HeadSHA; empty omits it.
 	DiffFingerprint string `json:"diffFingerprint,omitempty"`
-	PR              *int64 `json:"pr,omitempty"`
+	// DiffOwnHead accompanies HeadSHA and DiffFingerprint.
+	DiffOwnHead string `json:"diffOwnHead,omitempty"`
+	PR          *int64 `json:"pr,omitempty"`
 }
 
 func (c *Client) State(ctx context.Context, id, epoch int64, state State) error {

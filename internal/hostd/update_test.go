@@ -32,6 +32,10 @@ type updateFixture struct {
 	Cycles                []map[string]any
 	ResultStatus          int
 	DrainStatus           int
+	DeleteDrainStatus     int
+	CycleStatus           int
+	RejectUpdate          bool
+	RejectedUpdates       int
 	Reported              []string
 }
 
@@ -90,6 +94,10 @@ func newUpdateFixture(t *testing.T) *updateFixture {
 			f.Drain = &Drain{By: "hostd:test", At: f.Now, Until: body.Until}
 			json.NewEncoder(w).Encode(map[string]any{"drain": f.Drain})
 		case strings.HasSuffix(req.URL.Path, "/drain") && req.Method == "DELETE":
+			if f.DeleteDrainStatus != 0 {
+				w.WriteHeader(f.DeleteDrainStatus)
+				return
+			}
 			f.Drain = nil
 			w.Write([]byte("{}"))
 		case strings.HasSuffix(req.URL.Path, "image-result"):
@@ -120,6 +128,17 @@ func newUpdateFixture(t *testing.T) *updateFixture {
 				}
 			}
 			if body.Cycle != nil {
+				if f.RejectUpdate {
+					if _, hasUpdate := body.Cycle["update"]; hasUpdate {
+						f.RejectedUpdates++
+						w.WriteHeader(400)
+						return
+					}
+				}
+				if f.CycleStatus != 0 {
+					w.WriteHeader(f.CycleStatus)
+					return
+				}
 				f.Cycles = append(f.Cycles, body.Cycle)
 			}
 			w.Write([]byte(`{"saved":true}`))

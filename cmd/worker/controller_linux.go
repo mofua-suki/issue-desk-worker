@@ -127,6 +127,9 @@ func runControllerWithWebhookListen(ctx context.Context, api *intake.Client, hos
 		return maintainWorkspaces(ctx, eligible, controller.RefreshHostEnvironment, func(context.Context, []string) error { return nil }, cleaner.Cleanup)
 	}
 	runningRevision := workerRevision()
+	if runningRevision != nil {
+		controller.Revision = *runningRevision
+	}
 	stage = "runtime"
 	meter := hostload.New(configuration.RuntimeDir, hostload.Source{})
 	loadCtx, stopLoad := context.WithCancel(ctx)

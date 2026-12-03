@@ -167,6 +167,29 @@ func TestExecuteNamesFailedGitStep(t *testing.T) {
 	}
 }
 
+func TestNativeExecutionExitCodes(t *testing.T) {
+	root := t.TempDir()
+	tree := strings.Repeat("c", 40)
+	git := filepath.Join(root, "git")
+	sandbox := filepath.Join(root, "sandbox")
+	if err := os.WriteFile(git, []byte("#!/bin/sh\nfor arg do if [ \"$arg\" = write-tree ]; then echo "+tree+"; exit 0; fi; done\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sandbox, []byte("#!/bin/sh\nshift 3\nexec \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := &Runner{Root: root, sandbox: sandbox, Config: fleetconfig.Configuration{Fleet: fleetconfig.Fleet{Git: git, GiteaURL: "https://git.invalid"}}}
+	target := nativetest.Target{Host: "apple", Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Tree: tree}
+	for _, tc := range []struct{ code, status string }{{"3", "failed"}, {"0", "passed"}} {
+		t.Run(tc.code, func(t *testing.T) {
+			result := a.execute(context.Background(), "owner/project", target, fleetconfig.Repository{TestCommand: []string{"/bin/sh", "-c", "exit " + tc.code}})
+			if result.Status != tc.status || (tc.code == "3" && !strings.Contains(result.Message, "終了コード 3")) {
+				t.Fatalf("unexpected native result: %+v", result)
+			}
+		})
+	}
+}
+
 // テストの失敗の詳細は、理由の出る末尾を残し、1000文字に収める。
 func TestDiagnosticKeepsEnd(t *testing.T) {
 	a := &Runner{}

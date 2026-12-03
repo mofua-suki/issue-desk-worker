@@ -145,7 +145,7 @@ NASのようにcrontabの更新が許されない既存systemdホストでは、
 
 unitはそのプロセスだけ`env -u GODEBUG`で起動します。cron installerでcrontab更新が拒否された場合は非0で終了し、`linux_hostd_installed`を出しません。バイナリと資格情報の配置だけを周期登録成功と扱わず、systemdの実周期とtimerの次回時刻まで確認してください。
 
-チャット窓口の配布はIntakeのdeploy/clientsが管理します。`deploy/client/login-antigravity.sh`は同じcomposeの認証volumeに対して、保護設定をGo入口で準備してからログインします。Linuxの更新はホストのPython 3を使い、Node.jsはWorkerイメージ内の固定版を使います。
+チャット窓口の配布はIntakeのdeploy/clientsが管理します。`deploy/client/login-antigravity.sh`は同じcomposeの認証volumeに対して、保護設定をGo入口で準備してからログインします。WorkerはAntigravityの実装・独立レビューの呼び出し前にも保護設定を準備します。Linuxの更新はホストのPython 3を使い、Node.jsはWorkerイメージ内の固定版を使います。
 
 ## 固定テスト
 

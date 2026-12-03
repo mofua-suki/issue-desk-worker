@@ -156,11 +156,20 @@ func (r *Runtime) updateCycle(ctx context.Context) error {
 	return r.updateStep(ctx, nil, time.Time{})
 }
 
-func (r *Runtime) updateStep(ctx context.Context, result *ImmediateUpdateResult, waitUntil time.Time) error {
+func (r *Runtime) updateStep(ctx context.Context, result *ImmediateUpdateResult, waitUntil time.Time) (err error) {
 	u := &updateRun{r: r, ctx: ctx, result: result, waitUntil: waitUntil}
+	if result == nil {
+		defer func() {
+			if err != nil {
+				r.updateReport = nil
+				return
+			}
+			r.updateReport = u.updateReport()
+		}()
+	}
 	for _, step := range []func() (bool, error){u.resumeSaved, u.readDelivery, u.skipDelivery, u.prepareWait, u.startDrain, u.waitDrain} {
-		if done, err := step(); done {
-			return err
+		if done, stepErr := step(); done {
+			return stepErr
 		}
 	}
 	return u.swap()
@@ -178,12 +187,94 @@ type updateRun struct {
 	env       environment
 	snapshot  imageSnapshot
 	now       time.Time
+	reason    string
+	delivered bool
 }
 
-// set records the reason of an immediate update.
+type updateLag struct {
+	Target string    `json:"target"`
+	Since  time.Time `json:"since"`
+}
+
+// set records the reason of this update step and, for immediate updates, the
+// caller's result.
 func (u *updateRun) set(reason string) {
+	u.reason = reason
 	if u.result != nil {
 		u.result.Reason = reason
+	}
+}
+
+func (u *updateRun) updateReport() map[string]any {
+	if !u.delivered {
+		return nil
+	}
+	var state string
+	switch u.reason {
+	case "lazy_wait", "heartbeat_wait", "busy":
+		state = "waiting"
+	case "drain_timeout", "new_implementation", "drain_lost", "failed_tag":
+		state = "deferred"
+	case "same_version":
+		state = "reached"
+	case "pinned":
+		state = "pinned"
+	case "no_delivery":
+		_ = u.r.save("update-lag.json", nil)
+		return nil
+	default:
+		return nil
+	}
+	if state == "reached" || state == "pinned" {
+		_ = u.r.save("update-lag.json", nil)
+	}
+	current := u.env.Tag
+	if !tagPattern.MatchString(current) {
+		return nil
+	}
+	var target any
+	var targetTag string
+	switch state {
+	case "reached":
+		target = current
+	case "pinned":
+		if u.snapshot.Desired != nil {
+			if !tagPattern.MatchString(u.snapshot.Desired.Tag) {
+				return nil
+			}
+			target = u.snapshot.Desired.Tag
+		}
+	default:
+		if u.snapshot.Desired == nil || !tagPattern.MatchString(u.snapshot.Desired.Tag) || u.snapshot.Desired.Tag == current {
+			return nil
+		}
+		targetTag = u.snapshot.Desired.Tag
+		target = targetTag
+	}
+	var since, elapsed any
+	if state != "reached" && state != "pinned" {
+		now := u.r.Now().UTC()
+		var lag *updateLag
+		err := u.r.load("update-lag.json", &lag)
+		if err == nil && (lag == nil || lag.Target != targetTag || lag.Since.IsZero()) {
+			lag = &updateLag{Target: targetTag, Since: now}
+			err = u.r.save("update-lag.json", lag)
+		}
+		if err == nil {
+			lagSince := lag.Since.UTC()
+			if !lagSince.After(now) {
+				since = lagSince.Format(time.RFC3339Nano)
+				elapsed = int64(now.Sub(lagSince).Seconds())
+			}
+		}
+	}
+	return map[string]any{
+		"state":          state,
+		"reason":         u.reason,
+		"current":        current,
+		"target":         target,
+		"since":          since,
+		"elapsedSeconds": elapsed,
 	}
 }
 
@@ -260,6 +351,7 @@ func (u *updateRun) readDelivery() (bool, error) {
 	if err != nil {
 		return true, err
 	}
+	u.delivered = true
 	snapshot, state := u.snapshot, u.state
 	if result != nil && numeric(snapshot.Heartbeat) {
 		result.Implementing = *snapshot.Heartbeat.Implementing

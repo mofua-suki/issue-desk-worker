@@ -16,6 +16,38 @@ import path from 'node:path';
 const now = Date.parse('2026-11-01T00:00:00Z');
 const data = Buffer.from('fixed-package');
 const integrity = 'sha512-' + createHash('sha512').update(data).digest('base64');
+test('ChromiumCheckRequiresJapaneseFonts', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chromium-font-check-'));
+  try {
+    const bin = path.join(dir, 'bin');
+    fs.mkdirSync(bin);
+    const marker = path.join(dir, 'chromium-called');
+    const preload = path.join(dir, 'chromium.cjs');
+    fs.writeFileSync(preload, `const child = require('node:child_process');
+const original = child.execFileSync;
+child.execFileSync = function(command, args, options) {
+  if (command === '/usr/lib/chromium/chromium-headless-shell') {
+    require('node:fs').writeFileSync(${JSON.stringify(marker)}, JSON.stringify(args));
+    return '<html></html>';
+  }
+  return original.apply(this, arguments);
+};
+require('node:module').syncBuiltinESMExports();
+`);
+    const fontList = path.join(bin, 'fc-list');
+    for (const [output, expected] of [['Noto Sans CJK JP\n', 0], ['', 1], ['  \n', 1]] as const) {
+      fs.writeFileSync(fontList, `#!/bin/sh\n[ "$1" = ':lang=ja' ] || exit 2\nprintf '%b' ${JSON.stringify(output)}\n`, { mode: 0o755 });
+      fs.rmSync(marker, { force: true });
+      const result = spawnSync(process.execPath, ['--require', preload, new URL('./check-image-tools.mts', import.meta.url).pathname, '--chromium'], {
+        encoding: 'utf8', env: { ...process.env, PATH: bin },
+      });
+      assert.equal(result.status, expected, result.stderr);
+      const args = JSON.parse(fs.readFileSync(marker, 'utf8')) as string[];
+      assert.ok(args.includes('--dump-dom'));
+      assert.ok(args.includes('about:blank'));
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
 test('FlutterReadonlyRejectsInconsistentSDK', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flutter-inconsistent-'));
   try {

@@ -23,7 +23,14 @@ func noDiffInterrupted(t *testing.T) (*pipelineFixture, *int, *int, *string) {
 	f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
 		calls++
 		a, err := base(ctx, req)
-		if !req.Review {
+		if req.Review {
+			var value map[string]any
+			if err := json.Unmarshal(a.JSON, &value); err != nil {
+				t.Fatal(err)
+			}
+			value["acceptanceEvidence"] = []acceptanceEvidence{{Criterion: "README.mdがある", Evidence: "README.md:1"}}
+			a.JSON = encode(value)
+		} else {
 			if err := os.Remove(filepath.Join(req.Policy.Tree, "feature.txt")); err != nil {
 				t.Fatal(err)
 			}
@@ -55,9 +62,9 @@ func noDiffInterrupted(t *testing.T) (*pipelineFixture, *int, *int, *string) {
 				return true
 			}
 			if f.closed {
-				fmt.Fprint(w, `{"number":7,"title":"Implement feature","body":"受入条件: feature.txtを生成する","state":"closed"}`)
+				fmt.Fprint(w, `{"number":7,"title":"Implement feature","body":"受入条件: README.mdがある","state":"closed"}`)
 			} else {
-				fmt.Fprint(w, `{"number":7,"title":"Implement feature","body":"受入条件: feature.txtを生成する","state":"open","user":{"login":"issue-desk-intake"}}`)
+				fmt.Fprint(w, `{"number":7,"title":"Implement feature","body":"受入条件: README.mdがある","state":"open","user":{"login":"issue-desk-intake"}}`)
 			}
 			return true
 		}

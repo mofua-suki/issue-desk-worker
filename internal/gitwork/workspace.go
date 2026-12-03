@@ -120,13 +120,13 @@ func Open(ctx context.Context, c Config, repo, base, branch string, id int64) (*
 	if !gitea.ValidRepo(repo) || id < 1 || base == "" || strings.HasPrefix(base, "-") || !strings.HasPrefix(branch, "codex/") {
 		return nil, errors.New("作業リポジトリ・枝の指定が不正です")
 	}
-	return open(ctx, c, repo, base, branch, fmt.Sprintf("job-%d", id), false)
+	return open(ctx, c, repo, base, branch, fmt.Sprintf("job-%d", id))
 }
 func OpenRequest(ctx context.Context, c Config, repo, base, branch, id string) (*Workspace, error) {
 	if !gitea.ValidRepo(repo) || !ValidRequestID(id) || !validBranch(branch) || !validBranch(base) {
 		return nil, errors.New("依頼の作業枝が不正です")
 	}
-	return open(ctx, c, repo, base, branch, "request-"+id, false)
+	return open(ctx, c, repo, base, branch, "request-"+id)
 }
 
 // ValidSHA reports whether s is a full 40-hex Git object name.
@@ -142,10 +142,9 @@ func validBranch(branch string) bool { return ValidBranchShape(branch) }
 func ValidBranchShape(branch string) bool {
 	return branchShapePattern.MatchString(branch) && !strings.Contains(branch, "..") && !strings.Contains(branch, "//") && !strings.HasSuffix(branch, "/") && !strings.HasSuffix(branch, ".lock")
 }
-func open(ctx context.Context, c Config, repo, base, branch, treeID string, detached bool) (_ *Workspace, err error) {
-	lock := repositoryLock(c.Root + "/" + repo)
-	lock.Lock()
-	defer lock.Unlock()
+
+// openFetchedWorkspace prepares the mirror with the repository lock held.
+func openFetchedWorkspace(ctx context.Context, c Config, repo, base, branch, treeID string) (*Workspace, error) {
 	w := &Workspace{Config: c, Repo: repo, Default: base, Branch: branch, Mirror: filepath.Join(c.Root, "control", "repos", strings.ReplaceAll(repo, "/", "__")+".git"), Tree: filepath.Join(c.Root, "workspaces", strings.ReplaceAll(repo, "/", "__"), treeID)}
 	if err := os.MkdirAll(filepath.Dir(w.Mirror), 0700); err != nil {
 		return nil, err
@@ -166,20 +165,16 @@ func open(ctx context.Context, c Config, repo, base, branch, treeID string, deta
 	if err := w.fetch(ctx); err != nil {
 		return nil, err
 	}
-	if detached {
-		if err := os.MkdirAll(filepath.Dir(w.Tree), 0700); err != nil {
-			return nil, err
-		}
-		w.Tree, err = os.MkdirTemp(filepath.Dir(w.Tree), treeID+"-merge-")
-		if err != nil {
-			return nil, err
-		}
-		// A merge attempt that cannot open never runs, so its fresh tree is not kept.
-		defer func() {
-			if err != nil {
-				discardMergeTree(ctx, c, w.Mirror, w.Tree)
-			}
-		}()
+	return w, nil
+}
+
+func open(ctx context.Context, c Config, repo, base, branch, treeID string) (*Workspace, error) {
+	lock := repositoryLock(c.Root + "/" + repo)
+	lock.Lock()
+	defer lock.Unlock()
+	w, err := openFetchedWorkspace(ctx, c, repo, base, branch, treeID)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := os.Lstat(filepath.Join(w.Tree, ".git")); err == nil {
 		common, err := c.checked(ctx, w.Tree, "rev-parse", "--git-common-dir")
@@ -214,9 +209,7 @@ func open(ctx context.Context, c Config, repo, base, branch, treeID string, deta
 			return nil, err
 		}
 		args := []string{"--git-dir", w.Mirror, "worktree", "add"}
-		if detached {
-			args = append(args, "--detach", w.Tree, "refs/remotes/origin/"+branch)
-		} else if existing.Code != 0 {
+		if existing.Code != 0 {
 			args = append(args, "-b", branch, w.Tree, start)
 		} else {
 			args = append(args, w.Tree, branch)

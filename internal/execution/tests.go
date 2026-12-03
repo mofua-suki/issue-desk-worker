@@ -175,6 +175,11 @@ func (e *Executor) fixedTest(ctx context.Context, repo Repository, r *journal.Re
 		}
 	}
 	result, err := e.measuredTest(ctx, repo, r, "fixed-test", prepare...)
+	if err == nil && r.ID != 0 && result.attemptStarted {
+		if saveErr := e.recordFixedTestRun(r, result.attemptStartedAt.UTC(), result.attemptFinishedAt.UTC(), result); saveErr != nil {
+			return result, saveErr
+		}
+	}
 	result.AppliedEdits = r.AppliedEdits
 	if err == nil && r.Timing != nil && r.Timing.Generation == r.Generation && r.Timing.Epoch == r.Epoch {
 		entry := journal.FixedTestTiming{Passed: result.Passed}
@@ -305,9 +310,13 @@ func (e *Executor) runMeasuredTest(ctx context.Context, repo Repository, r *jour
 			}
 		}
 	}
-	started := time.Now()
+	invocationStarted := time.Now()
 	out, err := e.timedSandbox(ctx, r, steps, 3, repo.TestCommand, timeout, true)
 	finished := time.Now()
+	started := invocationStarted
+	if !out.StartedAt.IsZero() {
+		started = out.StartedAt
+	}
 	observation, environment := e.testObservationContext(ctx, r, repo.TestCommand, out, err, started, finished, source)
 	stderr := out.Err
 	warning := ""
@@ -323,7 +332,11 @@ func (e *Executor) runMeasuredTest(ctx context.Context, repo Repository, r *jour
 		// 抜粋は出力の末尾寄りなので、中断の理由を先頭に固定で置く。
 		warning = outputLimitNote + "\n" + warning
 	}
-	result := TestResult{AppliedEdits: r.AppliedEdits, Observation: observation, Passed: err == nil && out.Code == 0, Command: safeTestCommand(e, repo.TestCommand), Detail: warning + failureExcerpt(detail, 4000-len([]rune(warning))), ElapsedMS: time.Since(started).Milliseconds()}
+	result := TestResult{AppliedEdits: r.AppliedEdits, Observation: observation, Passed: err == nil && out.Code == 0, Command: safeTestCommand(e, repo.TestCommand), Detail: warning + failureExcerpt(detail, 4000-len([]rune(warning))), ElapsedMS: finished.Sub(invocationStarted).Milliseconds()}
+	result.attemptStarted = true
+	result.attemptStartedAt = started
+	result.attemptFinishedAt = finished
+	result.attemptEnvironmentFailure = !result.Passed && (out.Code == 126 || out.Code == 127 || fixedTestEnvironmentDiagnostic(detail))
 	result.outputLimit = errors.Is(err, process.ErrOutputLimit)
 	result.staticFailure = err == nil && out.Code != 0 && !out.Interrupted && staticOrBuildFailure(detail, observation)
 	result.Diagnostic = e.testDiagnostic(ctx, r, source, repo.TestCommand, observation, environment, out, err, started, finished, timeout)

@@ -19,7 +19,7 @@ var assets embed.FS
 func Schema(review bool) []byte { return build(review, true) }
 
 // 旧レビューの受信時だけ省略を許す欄。送信用の契約では必須のままにする。
-var optionalReviewReceiveFields = map[string]bool{"recordOnly": true, "previousFindings": true, "interrupts": true}
+var optionalReviewReceiveFields = map[string]bool{"recordOnly": true, "previousFindings": true, "interrupts": true, "acceptanceEvidence": true, "acceptanceUnmet": true, "acceptanceObservations": true}
 
 // build の strict が偽のときは、旧形式との互換性のため追加項目を省略できる。
 func build(review, strict bool) []byte {
