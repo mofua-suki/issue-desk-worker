@@ -17,6 +17,15 @@ func TestPrepareAntigravityKeepsAuthenticationAndEnforcesProtection(t *testing.T
 		}
 		t.Setenv(key, path)
 	}
+	configured := filepath.Join(root, "configured")
+	if err := os.Mkdir(configured, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(configured, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ISSUE_DESK_AGY_DIR", link)
 	file := filepath.Join(root, "agy", "settings.json")
 	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 		t.Fatal(err)
@@ -62,7 +71,7 @@ func TestPrepareAntigravityKeepsAuthenticationAndEnforcesProtection(t *testing.T
 		have[value] = true
 	}
 	required := []string{"command(*)"}
-	for _, dir := range append(dirs, "/data/agy") {
+	for _, dir := range append(dirs, "/data/agy", configured) {
 		for _, action := range []string{"read_file", "write_file"} {
 			required = append(required, action+"("+filepath.ToSlash(filepath.Clean(dir))+")")
 		}
@@ -96,6 +105,24 @@ func TestPrepareAntigravityKeepsAuthenticationAndEnforcesProtection(t *testing.T
 	if string(a) != "untouched" {
 		t.Fatal("認証を変更しました")
 	}
+	for _, value := range []string{"", "unset"} {
+		t.Setenv("ISSUE_DESK_AGY_DIR", "")
+		if value == "unset" {
+			if err := os.Unsetenv("ISSUE_DESK_AGY_DIR"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := PrepareAntigravity(file, p); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkAntigravity(request); err != nil {
+			t.Fatal(err)
+		}
+		content, err := os.ReadFile(auth)
+		if err != nil || string(content) != "untouched" {
+			t.Fatal("authentication changed", err)
+		}
+	}
 	stat, _ := os.Stat(file)
 	if stat.Mode().Perm() != 0600 {
 		t.Fatal(stat.Mode())
@@ -105,5 +132,36 @@ func TestPrepareAntigravityRejectsWorkspaceCoveringFolder(t *testing.T) {
 	root := t.TempDir()
 	if err := PrepareAntigravity(filepath.Join(root, "settings.json"), Policy{Root: root, TokenFile: filepath.Join(root, "private", "token")}); err == nil {
 		t.Fatal("作業領域を覆う拒否を保存しました")
+	}
+}
+
+func TestAntigravityReviewSettingsProtectResolvedProfile(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	profiles := filepath.Join(root, "profiles")
+	for _, dir := range []string{home, profiles} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(profiles, filepath.Join(home, ".gemini")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("ISSUE_DESK_AGY_DIR", "")
+	policy := Policy{
+		Root:      filepath.Join(root, "runtime"),
+		TokenFile: filepath.Join(root, "private", "worker-token"),
+	}
+	alias := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
+	if err := PrepareAntigravity(alias, policy); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := filepath.EvalSymlinks(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := antigravityConfig(Request{AntigravitySettings: settings, Policy: policy}); err != nil {
+		t.Fatalf("the independent review rejected prepared settings at the resolved path: %v", err)
 	}
 }

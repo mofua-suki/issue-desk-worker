@@ -246,6 +246,23 @@ func (e *Executor) finish(r *journal.Record, status, reason, summary string, vie
 		}
 		result["questions"] = []string{}
 	}
+	if status == "held" && reason == "question" {
+		// 待機の原因は Worker が保持する値だけを既存の欄へ載せ、推測で補わない。
+		var implementation Implementation
+		if json.Unmarshal(r.Result, &implementation) == nil {
+			if len(implementation.Questions) > 0 {
+				for i, question := range implementation.Questions {
+					implementation.Questions[i] = e.redact(question)
+				}
+				result["questions"] = clipQuestions(implementation.Questions)
+			}
+			if hasJSON(implementation.Incomplete) {
+				if incomplete := clipIncomplete(implementation.Incomplete, e.redact); incomplete != nil {
+					result["incomplete"] = incomplete
+				}
+			}
+		}
+	}
 	if status == "merged" && r.PR > 0 && gitwork.ValidSHA(r.Head) {
 		result["mergeCommit"] = r.Head
 	}

@@ -33,10 +33,11 @@ func agyHoldFixture(t *testing.T) {
 }
 func TestAntigravityDenialClassificationMatchesOldCaller(t *testing.T) {
 	e := &Executor{}
+	t.Setenv("ISSUE_DESK_AGY_DIR", "/fixture/runtime/workspaces/protected")
 	e.Config.RuntimeDir = "/fixture/runtime"
 	e.Config.WorkerTokenFile = "/fixture/runtime/workspaces/private/token"
 	_ = json.Unmarshal([]byte(`{"antigravity":{"settingsFile":"/fixture/gemini/antigravity-cli/settings.json"}}`), &e.Config.Fleet)
-	expected := []any{"RunCommand", map[string]any{"tool": "Bash", "command": "Read"}, map[string]any{"tool": "RunCommand", "display_name": "Read"}, map[string]any{"tool": "Edit", "path": "src/a"}, map[string]any{"tool": "Read", "path": "/outside/a"}, map[string]any{"tool": "Read", "path": "../outside/a"}, map[string]any{"tool": "Read", "path": "/fixture/runtime/workspaces-other/a"}, map[string]any{"tool": "Read", "path": "private/a"}, map[string]any{"tool": "Read", "path": 42}}
+	expected := []any{map[string]any{"tool": "Read", "path": "protected/auth"}, "RunCommand", map[string]any{"tool": "Bash", "command": "Read"}, map[string]any{"tool": "RunCommand", "display_name": "Read"}, map[string]any{"tool": "Edit", "path": "src/a"}, map[string]any{"tool": "Read", "path": "/outside/a"}, map[string]any{"tool": "Read", "path": "../outside/a"}, map[string]any{"tool": "Read", "path": "/fixture/runtime/workspaces-other/a"}, map[string]any{"tool": "Read", "path": "private/a"}, map[string]any{"tool": "Read", "path": 42}}
 	for _, v := range expected {
 		if got := e.classifyAGYDenials([]json.RawMessage{deniedRaw(v)}); got.Inside+got.Pathless != 0 {
 			t.Fatal("想定内を想定外に分類", v, got)
@@ -48,10 +49,62 @@ func TestAntigravityDenialClassificationMatchesOldCaller(t *testing.T) {
 			t.Fatal(v, got)
 		}
 	}
+	for _, setting := range []string{"", "unset"} {
+		t.Setenv("ISSUE_DESK_AGY_DIR", "")
+		if setting == "unset" {
+			if err := os.Unsetenv("ISSUE_DESK_AGY_DIR"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, item := range []struct {
+			path   string
+			inside int
+		}{{"/data/agy/auth", 0}, {"src/a", 1}} {
+			got := e.classifyAGYDenials([]json.RawMessage{deniedRaw(map[string]any{"tool": "Read", "path": item.path})})
+			if got.Inside != item.inside || got.Pathless != 0 {
+				t.Fatal(setting, item, got)
+			}
+		}
+	}
 	for _, v := range []any{"Read", "Read denied", map[string]any{"tool": "Read"}, map[string]any{"action": "read_file", "path": "   "}} {
 		if got := e.classifyAGYDenials([]json.RawMessage{deniedRaw(v)}); got.Pathless != 1 || got.Inside != 0 {
 			t.Fatal(v, got)
 		}
+	}
+}
+
+func TestAntigravityLinkedProtectedReadDoesNotHold(t *testing.T) {
+	for _, configuredLink := range []bool{false, true} {
+		t.Run(fmt.Sprint(configuredLink), func(t *testing.T) {
+			f := antigravityPipeline(t, false)
+			workspaces := filepath.Join(f.Executor.Config.RuntimeDir, "workspaces")
+			if err := os.MkdirAll(workspaces, 0700); err != nil {
+				t.Fatal(err)
+			}
+			protected := filepath.Join(f.root, "credentials")
+			if err := os.MkdirAll(protected, 0700); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(workspaces, "credentials-link")
+			if err := os.Symlink(protected, link); err != nil {
+				t.Fatal(err)
+			}
+			setting := protected
+			if configuredLink {
+				setting = link
+			}
+			t.Setenv("ISSUE_DESK_AGY_DIR", setting)
+			r := &journal.Record{ID: 1, Repo: "owner/project", Issue: 7}
+			denied := []json.RawMessage{deniedRaw(map[string]any{"tool": "Read", "path": filepath.Join(link, "missing", "auth")})}
+			kinds, err := f.Executor.recordAntigravityDenied(Descriptor{Descriptor: jobspec.Descriptor{ID: 1}}, r, denied)
+			if err != nil || kinds.Inside != 0 || kinds.Pathless != 0 || r.AntigravityDenialHold != nil {
+				t.Fatalf("classification or hold: %+v %v %+v", kinds, err, r.AntigravityDenialHold)
+			}
+			stored, err := f.Executor.Store.Load(1)
+			if err != nil || stored.AntigravityDenialHold != nil || stored.AntigravityDenied[0].Unexpected != 0 {
+				t.Fatalf("stored record: %+v %v", stored, err)
+			}
+		})
 	}
 }
 func TestAntigravityCommandDenialGetsOneSameConversationReminder(t *testing.T) {

@@ -41,8 +41,12 @@ type Progress struct {
 	// MergeError はマージ要求の失敗理由（資格情報を伏せたもの）。読み直しに失敗して再開しても理由を失わないよう保存する。
 	MergeError string `json:"mergeError,omitempty"`
 	// ApprovalRecorded は承認の記録をPRへ投稿済みであることを表す。再開で二重に投稿しない。
-	ApprovalRecorded bool            `json:"approvalRecorded,omitempty"`
-	Result           json.RawMessage `json:"result,omitempty"`
+	ApprovalRecorded bool `json:"approvalRecorded,omitempty"`
+	// FailureCause は、結果を出せずに終わった直前の処理の確定的な原因（値を含まない固定の文）。
+	// FailureCount は同じ原因が続いた回数。再起動しても数え直さないよう保存する。
+	FailureCause string          `json:"failureCause,omitempty"`
+	FailureCount int             `json:"failureCount,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
 }
 
 // Store is the directory of saved requests under a runtime directory.

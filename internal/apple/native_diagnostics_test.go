@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"unicode/utf16"
 
@@ -42,6 +43,7 @@ func TestNativeFailureDiagnostics(t *testing.T) {
 	}{
 		{"xcode", "Test Case '-[RunnerTests testAlarm]' failed\nerror: some build error\npreceding marker\n** TEST FAILED **\n", "", []string{"testAlarm", "error: some build error", "preceding marker"}},
 		{"flutter and listing", "before flutter\n[E] flutter failure\nafter flutter\nSome tests failed\nFailing tests:\n  RunnerTests/testOther\n\nlast line\n", "", []string{"before flutter", "[E] flutter failure", "after flutter", "Some tests failed", "RunnerTests/testOther", "last line"}},
+		{"url and home", "error: https:" + "//user:" + "pass" + "@extra:" + "word" + "@example.invalid /Users/alice/work\n", "", []string{"https://[REDACTED]@example.invalid", "~/work"}},
 		{"secrets", "out " + worker + " " + server + " " + known + "\n", "err " + worker + " " + server + " " + known + "\n", []string{"out [秘密] [秘密] [REDACTED]", "err [秘密] [秘密] [REDACTED]"}},
 		{"both tails", strings.Repeat("o", 5000) + "\nstdout tail\n", strings.Repeat("e", 5000) + "\nstderr tail\n", []string{"stdout tail", "stderr tail"}},
 		{"long priority with short tail", "Test Case '-[RunnerTests testLongFailure]' failed " + strings.Repeat("😀", 775) + "\nordinary tail\n", "", []string{"testLongFailure", "ordinary tail"}},
@@ -66,7 +68,7 @@ func TestNativeFailureDiagnostics(t *testing.T) {
 					t.Errorf("missing %q in %q", want, result.Message)
 				}
 			}
-			for _, secret := range []string{worker, server, known} {
+			for _, secret := range []string{worker, server, known, "user:" + "pass", "extra:" + "word"} {
 				if strings.Contains(result.Message, secret) {
 					t.Error("secret exposed")
 				}
@@ -76,4 +78,76 @@ func TestNativeFailureDiagnostics(t *testing.T) {
 			}
 		})
 	}
+
+	t.Setenv("HOME", filepath.Join(root, "user-home"))
+	sdkRoot := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(sdkRoot, "special"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, stage string
+		setup       func(*Runner) fleetconfig.Repository
+	}{
+		{"checkout temp", "一時領域", func(r *Runner) fleetconfig.Repository {
+			r.Root = filepath.Join(root, "missing", "child")
+			return fleetconfig.Repository{}
+		}},
+		{"short git error", "Git準備", func(r *Runner) fleetconfig.Repository {
+			script := filepath.Join(root, "short-git")
+			detail := "https:" + "//user:" + "pass" + "@extra:" + "word" + "@example.invalid /Users/alice/work"
+			if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf %s "+shellArg(detail)+" >&2\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			r.Config.Git = script
+			return fleetconfig.Repository{}
+		}},
+		{"long git error", "Git準備", func(r *Runner) fleetconfig.Repository {
+			script := filepath.Join(root, "long-git")
+			detail := "https:" + "//user:" + "pass" + "@extra:" + "word" + "@example.invalid /Users/alice/work " + strings.Repeat("x", 1800) + " final-reason"
+			if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf %s "+shellArg(detail)+" >&2\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			r.Config.Git = script
+			return fleetconfig.Repository{}
+		}},
+		{"git", "Git準備", func(r *Runner) fleetconfig.Repository {
+			r.Config.Git = filepath.Join(root, "missing-git")
+			return fleetconfig.Repository{}
+		}},
+		{"sdk", "SDK検査", func(r *Runner) fleetconfig.Repository {
+			return fleetconfig.Repository{TestCommand: []string{"true"}, NativeToolRoots: []string{"/Users/alice/missing"}}
+		}},
+		{"long sdk", "SDK検査", func(r *Runner) fleetconfig.Repository {
+			return fleetconfig.Repository{TestCommand: []string{"true"}, NativeToolRoots: []string{"/Users/alice/" + strings.Repeat("x", 1800) + "sdk-end"}}
+		}},
+		{"sdk copy", "SDKコピー", func(r *Runner) fleetconfig.Repository {
+			return fleetconfig.Repository{TestCommand: []string{"true"}, NativeToolRoots: []string{sdkRoot}}
+		}},
+		{"sandbox", "sandbox起動", func(r *Runner) fleetconfig.Repository {
+			r.sandbox = filepath.Join(root, "missing-sandbox")
+			return fleetconfig.Repository{TestCommand: []string{"true"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &Runner{Root: a.Root, sandbox: a.sandbox, Config: a.Config, Bootstrap: a.Bootstrap}
+			policy := tc.setup(runner)
+			result := runner.execute(context.Background(), "owner/project", target, policy)
+			if result.Status != "unrunnable" || !strings.Contains(result.Message, tc.stage) {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			if tc.name == "long git error" && (!strings.Contains(result.Message, "final-reason") || strings.Contains(result.Message, "user:"+"pass") || strings.Contains(result.Message, "extra:"+"word")) {
+				t.Fatalf("unsafe or missing reason: %s", result.Message)
+			}
+			if tc.name == "short git error" && (!strings.Contains(result.Message, "https://[REDACTED]@example.invalid") || !strings.Contains(result.Message, "~/work") || strings.Contains(result.Message, "user:"+"pass") || strings.Contains(result.Message, "extra:"+"word")) {
+				t.Fatalf("missing sanitized diagnostic: %s", result.Message)
+			}
+			if tc.name == "long sdk" && !strings.Contains(result.Message, "sdk-end") {
+				t.Fatalf("missing SDK reason: %s", result.Message)
+			}
+			if strings.Contains(result.Message, "/Users/alice") || len(utf16.Encode([]rune(result.Message))) > 3000 {
+				t.Fatalf("unsafe diagnostic: %s", result.Message)
+			}
+		})
+	}
+
 }

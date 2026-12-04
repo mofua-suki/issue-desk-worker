@@ -25,11 +25,13 @@ func reviewPromptData(raw json.RawMessage) json.RawMessage {
 	}
 	_, hasDeliveries := value["deferredReviewDeliveries"]
 	_, hasNotes := value["currentReviewNotes"]
-	if !hasDeliveries && !hasNotes {
+	_, hasIndependent := value["independentReviews"]
+	if !hasDeliveries && !hasNotes && !hasIndependent {
 		return append(json.RawMessage(nil), raw...)
 	}
 	delete(value, "deferredReviewDeliveries")
 	delete(value, "currentReviewNotes")
+	delete(value, "independentReviews")
 	return encode(value)
 }
 

@@ -63,6 +63,92 @@ func TestProviderSamplesReachSavedUsage(t *testing.T) {
 	}
 }
 
+// usageRateLimitRow runs a fake provider, records the answer and returns the usage row
+// as the intake receives it, after the journal round trip.
+func usageRateLimitRow(t *testing.T, provider, stream string, apiKey string) map[string]any {
+	t.Helper()
+	s := &limitServer{}
+	e, r := limitExecutor(t, s)
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "provider")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\ncat <<'FIXTURE'\n"+stream+"\nFIXTURE\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", t.TempDir())
+	settings := providers.Settings{Provider: provider}
+	answer, _ := providers.Call(context.Background(), providers.Request{Settings: settings, Policy: providers.Policy{Root: dir, Tree: dir}, Codex: exe, Claude: exe, APIKey: apiKey})
+	d := Descriptor{Descriptor: jobspec.Descriptor{Repo: "o/r", Issue: 1}}
+	if err := e.recordUsage(r, d, settings, "test", answer); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := e.Store.Load(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.flushUsage(context.Background(), saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.bodies) == 0 || len(s.bodies[0]["usage"]) != 1 {
+		t.Fatal(s.bodies)
+	}
+	return s.bodies[0]["usage"][0]
+}
+
+func TestUsageRateLimitFromProviderOutput(t *testing.T) {
+	stream := `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1794024000,"rateLimitType":"seven_day","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0,"resetsAt":1793000000,"status":"allowed"},"seven_day":{"utilization":0.29,"resetsAt":1794024000}}}}
+{"type":"result","usage":{"input_tokens":10,"output_tokens":2}}`
+	row := usageRateLimitRow(t, "claude", stream, "")
+	limit, ok := row["rateLimit"].(map[string]any)
+	if !ok || len(limit) != 6 {
+		t.Fatal(row["rateLimit"])
+	}
+	windows, _ := limit["windows"].(map[string]any)
+	five, _ := windows["five_hour"].(map[string]any)
+	seven, _ := windows["seven_day"].(map[string]any)
+	// 実測の0は欠測ではなく0のまま送る。
+	if limit["type"] != "seven_day" || limit["status"] != "allowed_warning" || limit["utilization"] != 0.29 || limit["resetsAt"] != "2026-11-07T04:00:00.000Z" || limit["isUsingOverage"] != nil {
+		t.Fatal(limit)
+	}
+	if len(windows) != 2 || len(five) != 2 || five["utilization"] != float64(0) || len(seven) != 2 || seven["utilization"] != 0.29 {
+		t.Fatal(windows)
+	}
+	if row["inputTokens"] != float64(10) {
+		t.Fatal(row)
+	}
+}
+
+// 同じ窓のイベントが複数届いたら、最上位と windows は同じ最新の観測を表す。
+func TestUsageRateLimitLatestReadingPerWindow(t *testing.T) {
+	stream := `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1794024000,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.9,"resetsAt":1794024000}}}}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1794027600,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.1,"resetsAt":1794027600}}}}
+{"type":"result","usage":{"input_tokens":10,"output_tokens":2}}`
+	row := usageRateLimitRow(t, "claude", stream, "")
+	limit, _ := row["rateLimit"].(map[string]any)
+	windows, _ := limit["windows"].(map[string]any)
+	seven, _ := windows["seven_day"].(map[string]any)
+	if limit["utilization"] != 0.1 || seven["utilization"] != 0.1 || limit["status"] != "allowed" || limit["resetsAt"] != seven["resetsAt"] {
+		t.Fatal(limit)
+	}
+}
+
+func TestUsageRateLimitUnavailable(t *testing.T) {
+	result := `{"type":"result","usage":{"input_tokens":10,"output_tokens":2}}`
+	event := `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.5}}}}`
+	for _, tc := range []struct{ name, provider, stream, key string }{
+		{"claude without event", "claude", result, ""},
+		{"claude api key", "claude", event + "\n" + result, "synthetic-key"},
+		{"codex without session record", "codex", `{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := usageRateLimitRow(t, tc.provider, tc.stream, tc.key)
+			value, present := row["rateLimit"]
+			if !present || value != nil {
+				t.Fatalf("取得不可は null で送る: %#v", row)
+			}
+		})
+	}
+}
+
 func TestUsageRowInvalidAndMeasuredZero(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

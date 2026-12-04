@@ -72,6 +72,7 @@ type Fleet struct {
 		Tiers map[string]Model `json:"tiers"`
 	} `json:"implementation"`
 	Review struct {
+		PairEnabled         bool   `json:"pairEnabled"`
 		Provider            string `json:"provider"`
 		ClaudeModel         string `json:"claudeModel"`
 		AntigravityReviewer string `json:"antigravityReviewer"`
@@ -205,27 +206,25 @@ func (c Configuration) SettingsFor(provider, tier string, review bool) (string, 
 			return "", "", "", errors.New("レビュー担当が不正です")
 		}
 	}
-	// An explicit temporary disable moves the affected work to the other configured provider.
-	setting, configured := c.Settings["providerDisable."+provider]
-	var disabled struct {
-		Until time.Time `json:"until"`
-	}
-	_ = json.Unmarshal(setting.Value, &disabled)
-	if configured && (disabled.Until.After(time.Now()) || setting.Until.After(time.Now())) {
+	if c.providerDisabled(provider, time.Now()) {
 		if review && c.Review.Provider != "" && c.Review.Provider != "opposite" {
 			return "", "", "", errors.New("指定されたレビュー担当は無効です")
 		}
-		if provider == "codex" {
-			provider = "claude"
-		} else if provider == "claude" {
-			provider = "codex"
+		alternate := c.availableProvider(provider, time.Now())
+		if alternate == "" {
+			return "", "", "", errors.New("有効な実行先がありません")
 		}
+		provider = alternate
 	}
 	if review && c.Review.Provider != "" && c.Review.Provider != "opposite" {
 		if (provider == "codex" && c.Codex == "") || (provider == "claude" && c.Claude == "") {
 			return "", "", "", errors.New("指定されたレビュー担当が設定されていません")
 		}
 	}
+	return c.providerSettings(provider, tier, review)
+}
+
+func (c Configuration) providerSettings(provider, tier string, review bool) (string, string, string, error) {
 	effort := c.Effort
 	if effort == "" {
 		effort = "medium"

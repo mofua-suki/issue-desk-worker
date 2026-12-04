@@ -79,3 +79,21 @@ func TestStoreReloadsPayloadWithHTMLCharacters(t *testing.T) {
 		t.Fatalf("違う内容を見逃しました: %v", err)
 	}
 }
+
+// 失敗の原因と回数は保存され、再起動後の読み直しでも続きから数えられる。
+func TestStoreKeepsFailureCountAcrossReload(t *testing.T) {
+	root := t.TempDir()
+	r := Request{ID: "1794000000000-aabbccdd", Kind: "merge_manual", Repo: "owner/project", Payload: json.RawMessage(`{"number":1}`)}
+	p, err := Under(root).Load(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.FailureCause, p.FailureCount = "Gitea APIがHTTP 403を返しました（GET /repos/{owner}/{repo}/pulls/{n}）", 2
+	if err := Under(root).Save(p); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Under(root).Load(r)
+	if err != nil || again.FailureCause != p.FailureCause || again.FailureCount != 2 || again.Stage != "claimed" {
+		t.Fatalf("again=%+v err=%v", again, err)
+	}
+}

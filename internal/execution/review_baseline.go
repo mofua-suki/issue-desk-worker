@@ -109,6 +109,7 @@ func reviewBaselineMatches(r *journal.Record, d Descriptor, requestHash string) 
 
 func (e *Executor) saveReviewBaseline(r *journal.Record, s gitwork.Snapshot, review Review, raw json.RawMessage, kind, requestHash string) error {
 	r.CarriedHeldReview = nil
+	r.ReviewPair = nil
 	hash, ok := reviewDiffHash(s.Diff)
 	if ok {
 		path := reviewBaselinePath(e.Config.RuntimeDir, r.ID)

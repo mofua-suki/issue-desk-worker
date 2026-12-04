@@ -265,15 +265,17 @@ func (a *Runner) execute(ctx context.Context, repo string, target nativetest.Tar
 	result = nativetest.Result{Status: "unrunnable", Head: target.Head, Base: target.Base, Tree: target.Tree, Message: "Git準備またはtree検証に失敗しました"}
 	dir, err := os.MkdirTemp(a.Root, checkoutPrefix)
 	if err != nil {
+		result.Message = "一時領域の作成に失敗しました: " + a.diagnostic(process.Result{}, err)
 		return result
 	}
 	defer removeTemp(dir)
-	git := gitwork.Config{Git: a.Config.Git, Root: dir, BaseURL: a.Config.GiteaURL, TokenFile: a.Config.WorkerTokenFile, Executable: a.Executable, User: a.Config.GitUser}
+	git := gitwork.Config{Git: a.Config.Git, Root: dir, BaseURL: a.Config.GiteaURL, TokenFile: a.Config.WorkerTokenFile, Executable: a.Executable, User: a.Config.GitUser,
+		RedactStderr: func(stderr string) string { return a.diagnostic(process.Result{Err: stderr}, nil) }}
 	// Name the step that failed and keep git's reason, so a refused fetch
 	// and a conflicting merge can be told apart in the result.
 	prepare := func(step string, args ...string) bool {
 		if _, err := git.Checked(ctx, dir, args...); err != nil {
-			result.Message = "Git準備（" + step + "）に失敗しました: " + clip(redact.Known(err.Error()), 800)
+			result.Message = "Git準備（" + step + "）に失敗しました: " + a.diagnostic(process.Result{}, err)
 			return false
 		}
 		return true
@@ -287,7 +289,7 @@ func (a *Runner) execute(ctx context.Context, repo string, target nativetest.Tar
 	}
 	tree, err := git.Checked(ctx, dir, "write-tree")
 	if err != nil {
-		result.Message = "Git準備（write-tree）に失敗しました: " + clip(redact.Known(err.Error()), 800)
+		result.Message = "Git準備（write-tree）に失敗しました: " + a.diagnostic(process.Result{}, err)
 		return result
 	}
 	if tree != target.Tree {
@@ -332,11 +334,10 @@ func (a *Runner) diagnostic(out process.Result, err error) string {
 			}
 		}
 	}
-	// Hide the known credential formats too, as the Linux worker does. Keep
-	// the end, where tools put the reason for failing.
-	message = redact.Known(message)
+	// Retain both the failure stage at the start and the tool's reason at the end.
+	message = redact.Diagnostic(message)
 	if runes := []rune(message); len(runes) > 1000 {
-		message = "…" + string(runes[len(runes)-999:])
+		message = string(runes[:250]) + "…" + string(runes[len(runes)-749:])
 	}
 	return message
 }

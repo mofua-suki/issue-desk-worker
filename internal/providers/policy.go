@@ -192,6 +192,36 @@ type Policy struct {
 	Temp                  string
 }
 
+// AntigravityDir returns the configured credential directory as an absolute, resolved path.
+func AntigravityDir() string {
+	value := os.Getenv("ISSUE_DESK_AGY_DIR")
+	if value == "" {
+		return ""
+	}
+	absolute, err := filepath.Abs(value)
+	if err != nil {
+		return value
+	}
+	return resolveExistingAncestors(absolute)
+}
+
+func resolveExistingAncestors(path string) string {
+	// Resolve existing ancestors too, so a directory created later below a
+	// symlink is protected at its eventual location.
+	parent, suffix := path, ""
+	for {
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			return filepath.Join(resolved, suffix)
+		}
+		next := filepath.Dir(parent)
+		if next == parent {
+			return path
+		}
+		suffix = filepath.Join(filepath.Base(parent), suffix)
+		parent = next
+	}
+}
+
 func protected(p Policy) []string {
 	dirs := []string{filepath.Dir(p.TokenFile), filepath.Join(p.Root, "state"), filepath.Join(p.Root, "control")}
 	if home, err := os.UserHomeDir(); err == nil {
@@ -201,6 +231,9 @@ func protected(p Policy) []string {
 		if value := os.Getenv(key); value != "" {
 			dirs = append(dirs, value)
 		}
+	}
+	if dir := AntigravityDir(); dir != "" {
+		dirs = append(dirs, dir)
 	}
 	return dirs
 }
@@ -254,6 +287,9 @@ func (p Policy) Args() []string {
 		for path, access := range flutterCacheAccess() {
 			filesystem[path] = access
 		}
+	}
+	if dir := AntigravityDir(); dir != "" {
+		filesystem[dir] = "deny"
 	}
 	domains := map[string]any{}
 	if !p.ReadOnly {
