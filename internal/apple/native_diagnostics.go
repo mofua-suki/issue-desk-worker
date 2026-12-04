@@ -22,7 +22,7 @@ func (a *Runner) nativeDiagnostic(out process.Result, err error) string {
 				}
 			}
 		}
-		return redact.Known(s)
+		return redact.Diagnostic(s)
 	}
 	streams := []string{clean(out.Out), clean(out.Err)}
 	if err != nil {

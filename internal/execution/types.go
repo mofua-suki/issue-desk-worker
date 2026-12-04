@@ -15,6 +15,7 @@ type Descriptor struct {
 	jobspec.Descriptor
 	// reportOnly runs the provider read-only to complete a report.
 	reportOnly bool
+	reviewer   string
 	// conflictResolution asks the provider to resolve a merge conflict.
 	conflictResolution bool
 	// finalApprovalFixedTest reruns only the fixed test for final approval.

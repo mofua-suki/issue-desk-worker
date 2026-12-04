@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"issue-desk-worker/internal/nativetest"
+	"issue-desk-worker/internal/redact"
 	"net/url"
 	"strings"
 	"time"
@@ -57,7 +58,7 @@ func (e *Executor) nativeGate(ctx context.Context, repo string, pr int64, w *git
 		return nil
 	}
 	hold := func(err error) error {
-		return &releaseHold{"review_held", "Appleネイティブ検証を確認できないためマージを保留します: " + clip(err.Error(), 500), map[string]any{"releasePending": true}}
+		return &releaseHold{"review_held", "Appleネイティブ検証を確認できないためマージを保留します: " + clip(e.redact(err.Error()), 500), map[string]any{"releasePending": true}}
 	}
 	tree, err := nativeMergedTree(ctx, w, base, head)
 	if err != nil {
@@ -135,7 +136,7 @@ func (e *Executor) nativeGate(ctx context.Context, repo string, pr int64, w *git
 			case "failed":
 				return hold(errors.New(nativeFailureReason(result.Message)))
 			case "unrunnable":
-				return hold(errors.New("native testを実行できませんでした"))
+				return hold(errors.New("native testを実行できませんでした: " + redact.Diagnostic(result.Message)))
 			case "interrupted":
 				return hold(errors.New("native testが中断されました"))
 			case "passed":
@@ -208,7 +209,7 @@ func (e *Executor) addNativeTestGate(repo string, who map[string]any) {
 	}
 }
 
-// nativeFailureReason exposes only a fixed stage name and exit code, never runner diagnostics.
+// nativeFailureReason carries sanitized diagnostics with the failure stage.
 func nativeFailureReason(message string) string {
 	stages := []struct{ suffix, name string }{
 		{"Flutterの依存関係を取得できません。", "Flutterの依存関係"},
@@ -220,7 +221,7 @@ func nativeFailureReason(message string) string {
 	}
 	name := ""
 	for _, stage := range stages {
-		if strings.HasSuffix(strings.TrimRight(message, "\r\n"), stage.suffix) {
+		if strings.Contains(message, stage.suffix) {
 			name = stage.name
 			break
 		}
@@ -243,7 +244,7 @@ func nativeFailureReason(message string) string {
 		name += "、終了コード " + code
 	}
 	if name != "" {
-		return "native testが不合格です（" + name + "）"
+		return "native testが不合格です（" + name + "）: " + redact.Diagnostic(message)
 	}
-	return "native testが不合格です"
+	return "native testが不合格です（段不明）: " + redact.Diagnostic(message)
 }

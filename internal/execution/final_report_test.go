@@ -59,6 +59,172 @@ func TestFinalReportContract(t *testing.T) {
 	}
 }
 
+func TestWaitCauseReport(t *testing.T) {
+	store, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	e := &Executor{Store: store}
+	cases := []struct {
+		name, reason, raw string
+	}{
+		{"question", "question", `{"status":"question","questions":["どちらの仕様にしますか"],"acceptanceTransfers":[],"followupIssues":[]}`},
+		{"incomplete question", "question", `{"status":"failed","incomplete":{"reason":"時間切れ","completed":null,"remaining":["残作業"],"blocked":false},"questions":[]}`},
+		{"prerequisite", "prerequisite_missing", `{"status":"failed","questions":[],"prerequisiteMissing":{"reason":"先行Issue未完了","artifacts":[{"artifact":"schema","repo":"a/b","issue":1}]}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := e.finish(&journal.Record{ID: 1, Result: json.RawMessage(tc.raw)}, "held", tc.reason, "summary", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Status != "held" || state.HoldReason != tc.reason {
+				t.Fatal(state)
+			}
+			var out map[string]json.RawMessage
+			if err := json.Unmarshal(state.Result, &out); err != nil {
+				t.Fatal(err)
+			}
+			nonEmpty := func(key string) bool {
+				v := strings.TrimSpace(string(out[key]))
+				return v != "" && v != "null" && v != "[]" && v != "{}"
+			}
+			switch tc.name {
+			case "question":
+				if !nonEmpty("questions") || out["prerequisiteMissing"] != nil {
+					t.Fatal(string(state.Result))
+				}
+			case "incomplete question":
+				if !nonEmpty("incomplete") || out["prerequisiteMissing"] != nil {
+					t.Fatal(string(state.Result))
+				}
+			default:
+				var missing map[string]json.RawMessage
+				if string(out["status"]) != `"failed"` || string(out["questions"]) != `[]` || out["incomplete"] != nil ||
+					json.Unmarshal(out["prerequisiteMissing"], &missing) != nil || len(missing) != 2 || !nonEmpty("prerequisiteMissing") || string(missing["reason"]) == `""` {
+					t.Fatal(string(state.Result))
+				}
+			}
+		})
+	}
+}
+
+// 長い質問や未完了情報があっても、待機原因を残したまま受付の result 上限内に収まる。
+func TestWaitCauseReportLimit(t *testing.T) {
+	store, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	e := &Executor{Store: store}
+	long := strings.Repeat("😀\"\n", 11000)
+	raw := encode(map[string]any{
+		"status":     "question",
+		"questions":  []string{long, "second"},
+		"incomplete": map[string]any{"reason": long, "completed": []string{long}, "remaining": []string{long, "x"}, "blocked": true},
+	})
+	state, err := e.finish(&journal.Record{ID: 1, Result: raw}, "held", "question", "summary", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Questions  []string
+		Incomplete struct {
+			Reason    string
+			Remaining []string
+			Blocked   bool
+		}
+	}
+	if err := json.Unmarshal(state.Result, &out); err != nil {
+		t.Fatal(err)
+	}
+	var decoded any
+	if err := json.Unmarshal(state.Result, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if state.Status != "held" || state.HoldReason != "question" || len(out.Questions) != 2 || out.Questions[0] == "" || out.Questions[1] != "second" ||
+		out.Incomplete.Reason == "" || len(out.Incomplete.Remaining) != 2 || !out.Incomplete.Blocked || resultUnits(decoded) > 32768 {
+		t.Fatalf("units=%d result=%.300s", resultUnits(decoded), state.Result)
+	}
+}
+
+// 省けない controllerFileActions が上限近くまで大きくても、複数の質問を残したまま result が32768単位以内に収まる。
+func TestWaitCauseReportRemainingCapacity(t *testing.T) {
+	store, err := journal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	e := &Executor{Store: store}
+	questions := []string{}
+	for i := 0; i < 10; i++ {
+		questions = append(questions, fmt.Sprintf("質問%d:", i)+strings.Repeat("あ", 295))
+	}
+	raw := encode(map[string]any{"status": "question", "questions": questions})
+	actions := []json.RawMessage{}
+	for i := 0; i < 3; i++ {
+		actions = append(actions, encode(map[string]any{"path": "f", "content": strings.Repeat("a", 10300)}))
+	}
+	state, err := e.finish(&journal.Record{ID: 1, Result: raw, ControllerChanges: actions}, "held", "question", "summary", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Status                string
+		Summary               string
+		ControllerFileActions []json.RawMessage
+		Questions             []string
+	}
+	var decoded any
+	if json.Unmarshal(state.Result, &out) != nil || json.Unmarshal(state.Result, &decoded) != nil {
+		t.Fatal(string(state.Result))
+	}
+	if state.Status != "held" || state.HoldReason != "question" || out.Status == "" || out.Summary == "" ||
+		len(out.ControllerFileActions) != 3 || len(out.Questions) == 0 || out.Questions[0] == "" || resultUnits(decoded) > 32768 {
+		t.Fatalf("units=%d result=%.300s", resultUnits(decoded), state.Result)
+	}
+}
+
+func TestWaitCauseReportPreservesOneUnitQuestion(t *testing.T) {
+	action := map[string]any{"path": "f", "content": ""}
+	fields := map[string]any{"status": "question", "questions": []any{"質"}, "controllerFileActions": []any{action}}
+	padding := strings.Repeat("a", 32768-resultUnits(fields))
+	action["content"] = padding
+	fields["questions"] = []any{strings.Repeat("😀", 40), "質"}
+	state := intake.State{Status: "held", HoldReason: "question", Result: encode(fields)}
+	if err := boundFinalResult(1, &state); err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(state.Result, &out); err != nil {
+		t.Fatal(err)
+	}
+	questions, _ := out["questions"].([]any)
+	actions, _ := out["controllerFileActions"].([]any)
+	if len(questions) != 1 || questions[0] != "質" || !reflect.DeepEqual(actions, []any{action}) || resultUnits(out) != 32768 {
+		t.Fatalf("質問の先頭1文字と既存欄が上限内に残らない: questions=%v units=%d", questions, resultUnits(out))
+	}
+}
+
+func TestWaitCauseReportKeepsLegacyReportAtResultLimit(t *testing.T) {
+	fields := map[string]any{
+		"implementationResult": map[string]any{"status": "question", "questions": []string{"質"}},
+		"retained":             "",
+	}
+	fields["retained"] = strings.Repeat("a", 32768-resultUnits(fields))
+	want := encode(fields)
+	fields["questions"] = []string{"質"}
+	state := intake.State{Status: "held", HoldReason: "question", Result: encode(fields)}
+
+	if err := boundFinalResult(1, &state); err != nil {
+		t.Fatal(err)
+	}
+	if string(state.Result) != string(want) {
+		t.Fatalf("expected the original %d-byte report at the limit, got %d bytes", len(want), len(state.Result))
+	}
+}
+
 func TestTransferReportValidation(t *testing.T) {
 	store, err := journal.Open(t.TempDir())
 	if err != nil {

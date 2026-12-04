@@ -46,6 +46,16 @@ type AppliedEdits struct {
 	WorkerID    string    `json:"workerId"`
 }
 
+type CompletedReview struct {
+	Provider string          `json:"provider"`
+	Answer   json.RawMessage `json:"answer"`
+}
+
+type ReviewPair struct {
+	InputHash string             `json:"inputHash"`
+	Completed [2]CompletedReview `json:"completed"`
+}
+
 type ReviewUsageRecovery struct {
 	Head      string `json:"head"`
 	Base      string `json:"base"`
@@ -88,6 +98,7 @@ type Record struct {
 	loaded                          bool
 	freshlySaved                    bool
 	ReviewBaseline                  *ReviewBaseline      `json:"reviewBaseline,omitempty"`
+	ReviewPair                      *ReviewPair          `json:"reviewPair,omitempty"`
 	ReviewUsageRecovery             *ReviewUsageRecovery `json:"reviewUsageRecovery,omitempty"`
 	CarriedHeldReview               *CarriedHeldReview   `json:"carriedHeldReview,omitempty"`
 	// Add rounds only through AddReviewRound so ReviewCounts stays accurate.

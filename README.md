@@ -48,9 +48,11 @@ make build REVISION="$(git rev-parse HEAD)"
 ./bin/worker run --config /絶対パス/config.local.json
 ```
 
-受付から設定を読み、選択したCLIの認証・版と、Codex CLIを用いた資格情報と状態領域の隔離を検査してから仕事を取得します。AI実装、固定テスト、独立レビュー、PR公開、マージの番、fast-forwardマージ、使用量と結果報告を管理します。独立レビューは通常は実装と反対の実行先を使いますが、実行先の一時無効により実装と同じ実行先になることがあります。停止・追加指示を受付APIから受け取り、実行中の子プロセスを中断します。
+受付から設定を読み、選択したCLIの認証・版と、Codex CLIを用いた資格情報と状態領域の隔離を検査してから仕事を取得します。AI実装、固定テスト、独立レビュー、PR公開、マージの番、fast-forwardマージ、使用量と結果報告を管理します。受付が2回の独立レビューを配布した構成では、実装担当以外の2つの実行先で、それぞれ1回行います。旧受付からの構成は従来どおり1回の独立レビューを行います。無効または未設定の担当があれば、実装担当が有効なときはその実行先を使い、その他の場合は利用できる担当を使います。同じ実行先で2回行うときも、実装および互いのレビューとセッションを共有しません。停止・追加指示を受付APIから受け取り、実行中の子プロセスを中断します。
 
 受付が配った仕事のleaseを更新し、公開前に所有権とマージの番を照合します。手動マージとブランチ指定のPR作成は、実装枠が埋まっていても処理できます。
+
+差分がない依頼は、受入条件ごとの対象版の根拠が揃うまで完了しません。この判定により依頼が止まり続ける場合は、`internal/execution/no_diff_evidence.go` の空差分完了の照合と、その通常・再開経路への適用を直接PRで元に戻せます。
 
 - [取得の再試行・公開条件・依頼キュー](docs/worker-runtime.md)
 - [生存・負荷・受け取り保留](docs/heartbeat.md)と[leaseの診断](docs/lease-diagnostics.md)
@@ -71,21 +73,11 @@ Workerと同じ3項目の設定を使います。
 ./bin/desk operation --config /絶対パス/config.local.json --method POST --path /api/issues --body-file /絶対パス/request.json
 ```
 
-`doctor`は設定APIを読み取るだけで、heartbeatや仕事取得を行いません。`get`は明示したAPIを1回読み取ります。`operation`はPOST・PUT・PATCH・DELETEとAPIパスを明示したときだけ送信します。`--body-file -`なら標準入力からJSONを読み取ります。引数に本文やトークンを直接渡す機能はありません。
-
-接続先は設定済みServerの`/api/`配下に限ります。任意URL、画面のCookie、一時キー、独自の認証ヘッダーへの切り替えはできません。操作可否はServerが判断し、拒否された操作の別経路での再送は行いません。
-
-送信ID（`id`・`requestId`など）は対象APIの契約に従って本文に指定します。本文のbytesとIDはそのまま送信し、IDの生成・置換・自動再送をしません。応答が届かなかった操作は、同じ送信IDの受付結果を読取APIで照合してから扱います。
-
-応答は`status`と`body`を分けたJSONです。`bodyType`は`json`・`text`・`empty`、読取不能なら`unavailable`です。トークン・秘密に該当する応答値は伏せ、`redacted: true`を付けます。JSONの数値を浮動小数点に変換しません。HTTP転送も元のstatusを表示し、転送先へ追従しません。
-
-終了コードはHTTP 2xxが0、HTTPによる拒否・失敗・転送が1、ローカル設定・引数・通信の失敗が2です。応答を得たHTTPエラーと、応答を得られない通信失敗を区別します。
+接続先の制約、標準入力と本文ファイル、送信IDと再送、応答形式・秘匿、終了コードは[desk CLI](docs/desk-cli.md)を参照してください。
 
 ## hostd
 
-登録済みのWorker版を各PCへ即時反映するには `hostd update-now --config /絶対パス/hostd/config.json --wait 10m` を使います。登録と各PCの切替は別です。終了コードと待機・復旧の扱いは [hostd更新手順](docs/hostd-update.md) を参照してください。通常の5分周期は変更しません。
-
-`cmd/hostd`はホスト上で1周期を実行します。Workerの3項目設定とは別に、既存のhostd設定・専用の`idh_`トークン・registryの読取専用パスワードを使います。トークンとパスワードは設定ファイルと同じフォルダーの`token`と`registry-password`に0600で置きます。
+`cmd/hostd`はホスト上で1周期を実行します。Workerの3項目設定とは別に、既存のhostd設定・専用の`idh_`トークン・registryの読取専用パスワードを使います。
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o bin/hostd ./cmd/hostd
@@ -93,27 +85,7 @@ CGO_ENABLED=0 go build -trimpath -o bin/hostd ./cmd/hostd
 ./bin/hostd --config /絶対パス/hostd/config.json
 ```
 
-`--check`は設定・資格情報・同時実行ロックを検査し、APIやDockerは呼びません。別の周期や即時反映がロックを持っているときは、設定と資格情報を確かめたうえで「実行ロック中です」と表示して0で終えます（user serviceの`ExecStartPre`を失敗にしないため）。通常は既存のホストタイマーから5分ごとに呼びます。設定の`url`はHTTPS、`host`は自分の担当名、`clientDir`は`compose.yaml`・`.env`・`update-linux.sh`を置く絶対パスです。
-
-更新は新しい引取の停止と新鮮なidle heartbeatを確認し、指定されたタグ・digestの起動を確認します。失敗時は前の環境へ戻します。工程と結果を原子的に保存し、結果送信の再試行で更新を繰り返しません。Dockerの環境失敗は版の不具合と区別して報告します。
-
-Linux hostdの`install`指示は、先に版を取得し、引き取り停止の応答と新鮮なheartbeatを確認した後、公開中の仕事が残っていてもWorkerをSIGTERM・猶予60秒で停止します。コンテナの停止を確認してから指定版へ切り替え、稼働コンテナのdigestと新版のready heartbeatを確認します。失敗時は直前の環境へ戻し、環境変更前の失敗でも停止した旧Workerを起動し直します。リースを返すAPIは呼ばず、保存済み工程・結果・未送信使用量の照合と再開は期限切れ後の再配布に委ねます。指示と未送信結果はhostdの状態領域へ原子的に保存し、同じIDを二度実行せず同じ結果を再送します。`rollback`・`pin`・`follow`指示は`unsupported`です。installによる版の固定は行わず、次の通常更新では受付のdesiredへ追従します。
-
-アプリの配置はローカル`apps`一覧の`repo/path/workDir/composeFiles/envFile/before/after/health`だけを使います。checkout後にsymlinkと実パスを検証し直し、起動確認に失敗した配置を前のコミットへ戻します。`readers`の`repo/path/checkCommand`はcleanな既定枝だけをfast-forwardします。`liveChecks`の`repo/path/command/timeoutSeconds`と遠隔依頼が完全一致した場合だけ実地確認を実行し、16KB以内の数値指標と検査結果だけを報告します。任意の遠隔コマンドは実行しません。
-
-NASホストの実地確認は`hostd live-check --config <live-check-host.jsonの絶対パス>`で実行します。単独設定の各`liveChecks`項目に`"checkout": true`を指定すると、cleanな専用Git作業ツリーで`origin`の既定ブランチを取得し、そこから到達できる依頼コミットをdetachedで取り出してから実行します。追跡対象外ファイルを含む未コミット変更がないこと、`origin`が対象リポジトリを指し、PC側のGit認証で取得できることが必要です。取得・到達確認・取り出しに失敗すると`checkout_failed`を返します。未指定ではHEADが依頼コミットと一致する必要があります。url/host/tokenFile/stateFile/liveChecksと保存済み{id,result}、0600の本人Bearerを使い、registry-passwordを要求しません。NASの既存Codex bindはCODEX_AUTH_DIR、Webhook公開先はWEBHOOK_BIND/WEBHOOK_PORTで.envに指定できます。未指定ならCodex認証はvolume、Webhookはloopback公開です。
-
-### macOSの単独実地確認
-
-Apple SiliconのmacOSで、別途用意した実行可能なMach-O arm64版hostd、Python 3、Gitと、受付へのHTTPS接続を使います。作業ツリーのoriginとGit認証を事前に用意し、既存の受付側経路で発行したトークンを標準入力に1行入力します。管理者権限やDockerは不要です。
-
-```sh
-bash deploy/client/macos-live-check/install.sh /絶対パス/hostd PC名 https://受付URL owner/repo /絶対パス/作業ツリー 300 true コマンド 引数
-```
-
-最後の引数以降はコマンド配列です。`true`はcheckoutを有効にし、`false`は無効にします。空白を含む引数はシェルで引用してください。LaunchAgentは対話シェルのPATHを引き継がないため、コマンドには実行ファイルの絶対パスを指定し、コマンド内で呼び出すツールも絶対パスを使うか、コマンド内でPATHを設定してください。実地確認ではcheckoutの設定にかかわらずGitを呼び出すため、LaunchAgentのPATHからGitを実行できる必要があります。設定・トークン・状態は `~/Library/Application Support/issue-desk/live-check` に保存され、利用者のLaunchAgentが5分ごとに実行します。標準出力と標準エラーは `/dev/null` に破棄されます。登録状態は `launchctl print gui/$(id -u)/com.issue-desk.live-check` で確認できます。停止するには `launchctl bootout gui/$(id -u)/com.issue-desk.live-check` を実行します。
-
-iOS simulatorを使う確認はMac上で実行し、作業ツリーとコマンドを実地確認用に設定してください。
+登録済みのWorker版を各PCへ即時反映するには `hostd update-now --config /絶対パス/hostd/config.json --wait 10m` を使います。登録と各PCの切替は別です。`--check`・実行ロック・終了コード・待機と復旧は[hostd更新手順](docs/hostd-update.md)、設定・Linux/macOSの導入・install指示の停止条件・実地確認は[hostdの設定・導入・実地確認](docs/hostd-setup.md)を参照してください。通常の5分周期は変更しません。
 
 ## Workerイメージ
 
@@ -139,11 +111,7 @@ hostdはイメージだけを更新し、配置済みのcomposeや更新スク�
 
 `worker token-place --config /state/config.local.json --phase existing|check|write|verify --kind worker-token --worker-id 担当名`は標準入力の既存GiteaトークンをworkerAccountsの所有者と照合します。writeではstate/private/worker-tokenへ0600で原子的に置換します。トークンを発行・失効しません。両色へ置く場合は両方をcheckした後でwrite・verifyします。
 
-`deploy/client/linux-hostd/install.sh`は配置先・担当名・HTTPS受付URL・Workerイメージ・任意のhostd配置先を引数で受け、既存hostdトークンとregistryパスワードの2行を標準入力で受け取ります。新バイナリ・設定の検査を済ませ、既存の制限・apps/readers/liveChecksを保ったまま5分周期のcrontabへ置きます。NAS側の資格情報発行、OS導入、全PCへの導入順序はIntakeの導入処理が管理します。
-
-NASのようにcrontabの更新が許されない既存systemdホストでは、権限を変更せず`deploy/client/linux-hostd/issue-desk-worker-hostd.service`と同名の`.timer`をuser unitとして使います。標準配置は`~/.local/share/issue-desk/worker/hostd/hostd`と同じフォルダーの`config.json`・既存`token`・`registry-password`です。Worker imageから抽出したバイナリを`--check`してから、2つのunitを`~/.config/systemd/user/`へ配置し、`daemon-reload`後にserviceを1回実行します。`systemctl --user show issue-desk-worker-hostd.service -p Result -p ExecMainStatus`と受付のhostdHealthで実周期の成功を確認してからtimerを有効化します。timerは完了後5分周期です。既存のcron周期がある場合は同時起動せず、そのhostd行だけを保留します。
-
-unitはそのプロセスだけ`env -u GODEBUG`で起動します。cron installerでcrontab更新が拒否された場合は非0で終了し、`linux_hostd_installed`を出しません。バイナリと資格情報の配置だけを周期登録成功と扱わず、systemdの実周期とtimerの次回時刻まで確認してください。
+hostdのLinux導入（`deploy/client/linux-hostd/install.sh`とsystemd user unit）は[hostdの設定・導入・実地確認](docs/hostd-setup.md#linuxの導入installsh)を参照してください。
 
 チャット窓口の配布はIntakeのdeploy/clientsが管理します。`deploy/client/login-antigravity.sh`は同じcomposeの認証volumeに対して、保護設定をGo入口で準備してからログインします。WorkerはAntigravityの実装・独立レビューの呼び出し前にも保護設定を準備します。Linuxの更新はホストのPython 3を使い、Node.jsはWorkerイメージ内の固定版を使います。
 

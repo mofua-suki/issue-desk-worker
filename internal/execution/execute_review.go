@@ -76,7 +76,14 @@ func (x *executionRun) reviewStage() stageOutcome {
 		return x.skipReview(snapshot)
 	}
 	prompt := reviewPrompt(x.d, x.issue.Title, x.issue.Body, r, snapshot, diffFile, kind)
-	answer, callErr := e.callAI(withReviewDiffSize(x.ctx, snapshot.Paths, snapshot.Diff), x.d, r, prompt+extra, true, files)
+	reviewContext := withReviewDiffSize(x.ctx, snapshot.Paths, snapshot.Diff)
+	var answer providers.Answer
+	var callErr error
+	if e.Config.Review.PairEnabled {
+		answer, callErr = e.callReviewPair(reviewContext, x.d, r, prompt+extra, files, digestReview(snapshot.Diff), len(snapshot.Paths) == 0)
+	} else {
+		answer, callErr = e.callAI(reviewContext, x.d, r, prompt+extra, true, files)
+	}
 	var recoveredReview Review
 	var recoveredNormalized json.RawMessage
 	var recoveredRepeated []string

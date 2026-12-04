@@ -71,9 +71,50 @@ func (e *Executor) recordUsage(r *journal.Record, d Descriptor, settings provide
 		}
 		r.WeightedUsage += float64(input) + 0.1*float64(cached) + 1.25*float64(write) + 5*float64(*usage.Output)
 	}
+	row["rateLimit"] = usageRateLimit(answer.Limits)
 	r.Usage = append(r.Usage, encode(row))
 	r.Limits = append(r.Limits, limitRows(e.Config.Host, answer.Limits)...)
 	return e.Store.Save(r)
+}
+
+const maxRateLimitWindows = 20
+
+// usageRateLimit は実行で読めた制限の値を、受付の使用量の行の rateLimit（6項目）に入れる。
+// 受付は窓を20件・名前を200文字までに制限する。名前のない値は受付が帰属できないので除く。
+// 最上位の項目は最も使用率の高い窓のもので、取れなかった項目は null にする。
+// 何も読めなかった実行は欄ごと null にし、受付が「不明」に数える。0にはしない。
+// 受付の欄に入らない isUsingOverage は常に null。
+func usageRateLimit(readings []providers.LimitReading) map[string]any {
+	// 同じ窓の読み取りは後のものが最新なので、窓ごとに最新を確定してから最上位を選ぶ。
+	latest := map[string]providers.LimitReading{}
+	var order []string
+	for _, reading := range readings {
+		name := reading.Limit
+		if strings.TrimSpace(name) == "" || len(name) > 200 {
+			continue
+		}
+		if _, dup := latest[name]; !dup {
+			if len(latest) >= maxRateLimitWindows {
+				continue
+			}
+			order = append(order, name)
+		}
+		latest[name] = reading
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	windows := map[string]any{}
+	var top *providers.LimitReading
+	for _, name := range order {
+		reading := latest[name]
+		windows[name] = map[string]any{"utilization": reading.Utilization, "resetsAt": reading.ResetsAt}
+		if top == nil || reading.Utilization != nil && (top.Utilization == nil || *reading.Utilization > *top.Utilization) {
+			picked := reading
+			top = &picked
+		}
+	}
+	return map[string]any{"status": top.Status, "type": top.Limit, "utilization": top.Utilization, "resetsAt": top.ResetsAt, "isUsingOverage": nil, "windows": windows}
 }
 
 var errUsageRefused = errors.New("使用量の報告が受付に保存されませんでした")

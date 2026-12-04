@@ -152,6 +152,15 @@ func (e *Executor) processRequests(ctx context.Context, eligible []string, kinds
 			if errors.Is(err, errRequestReleased) {
 				return errors.Join(failures...)
 			}
+			if err != nil && kind == "merge_manual" {
+				limited, countErr := e.recordRequestFailure(progress, err)
+				if countErr != nil {
+					failures = append(failures, fmt.Errorf("依頼%sの失敗回数を保存できません: %w", r.ID, countErr))
+				}
+				if limited != nil {
+					result, err = limited, nil
+				}
+			}
 			if err := e.saveRequestResult(progress, result, err); err != nil {
 				failures = append(failures, err)
 				continue

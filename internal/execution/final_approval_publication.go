@@ -34,10 +34,15 @@ func (e *Executor) openFinalPublication(ctx context.Context, d Descriptor, p fin
 	if r.Branch != d.Branch || r.PR != d.PR {
 		return hold("保存された公開対象が配布対象と一致しません")
 	}
-	if r.PendingRecovery != nil {
-		if r.PendingRecovery.Head != p.HeadSHA {
-			return hold("作業ツリーのheadが承認対象と一致しません")
+	if r.PendingRecovery != nil && r.PendingRecovery.Head != p.HeadSHA {
+		return hold("作業ツリーのheadが承認対象と一致しません")
+	}
+	if r.PendingRecovery != nil || r.Recovery != nil {
+		if err := gitwork.PrepareRecoveryMirror(ctx, e.gitConfig(), d.Repo); err != nil {
+			return nil, nil, workspaceOpenError{err}
 		}
+	}
+	if r.PendingRecovery != nil {
 		records, err := e.Store.ListIssue(d.Repo, d.Issue)
 		if err != nil {
 			return nil, nil, workspaceOpenError{err}

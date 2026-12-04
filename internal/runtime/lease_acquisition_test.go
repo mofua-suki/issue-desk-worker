@@ -120,7 +120,10 @@ func TestRecoveryHeartbeatDoesNotBlockAcquiredJob(t *testing.T) {
 					t.Error(err)
 				}
 				if status.Ready && status.Busy {
-					heartbeat <- status
+					select {
+					case heartbeat <- status:
+					default:
+					}
 					<-release
 				}
 				return leaseResponse(204, "")
@@ -131,7 +134,11 @@ func TestRecoveryHeartbeatDoesNotBlockAcquiredJob(t *testing.T) {
 				}
 				return leaseResponse(200, renewedJSON(time.Now().Add(5*time.Second)))
 			case "/api/v1/jobs/2/lease":
-				renewed <- struct{}{}
+				// Multiple renewals can arrive before the test reads the first one.
+				select {
+				case renewed <- struct{}{}:
+				default:
+				}
 				return leaseResponse(200, minimalRenewalJSON(time.Now().Add(time.Minute)))
 			case "/api/v1/jobs/2/state":
 				return leaseResponse(204, "")
@@ -150,6 +157,11 @@ func TestRecoveryHeartbeatDoesNotBlockAcquiredJob(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- r.Run(ctx) }()
+		defer func() {
+			close(release)
+			cancel()
+			<-done
+		}()
 		time.Sleep(7 * time.Second)
 		synctest.Wait()
 		select {
@@ -170,9 +182,6 @@ func TestRecoveryHeartbeatDoesNotBlockAcquiredJob(t *testing.T) {
 		default:
 			t.Fatal("lease was not renewed while heartbeat was blocked")
 		}
-		close(release)
-		cancel()
-		<-done
 	})
 }
 

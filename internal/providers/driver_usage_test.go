@@ -453,3 +453,25 @@ func TestCallCodexUsageMissingInfo(t *testing.T) {
 	a := callCodexUsage(t, "abc", action)
 	checkCodexTokens(t, a.Usage, &codexUsagePoint{600, 500, 30})
 }
+
+// The intake weighs an Antigravity row only when cacheReadTokens is known, and
+// stops automatic continuation when no row of the step can be weighed. The
+// usage below is the shape agy prints with --output-format json.
+func TestAntigravityUsageReadsCacheReadAndThinkingTokens(t *testing.T) {
+	root := antigravityOutput(`{"conversation_id":"ba0e7ec2-33a1-4ee8-a56c-c6b86ecefe82","status":"SUCCESS","response":"OK\n","duration_seconds":3.06,"num_turns":1,"usage":{"input_tokens":10121,"output_tokens":29,"thinking_tokens":27,"cache_read_tokens":0,"total_tokens":10150}}`)
+	var answer Answer
+	antigravityMetadata(root, &answer)
+	u := answer.Usage
+	if u.Input == nil || *u.Input != 10121 || u.Cached == nil || *u.Cached != 0 || u.Output == nil || *u.Output != 56 {
+		t.Fatalf("Antigravityの使用量を読み落としました: %+v", u)
+	}
+	cached := readUsage(json.RawMessage(`{"input_tokens":5,"output_tokens":2,"thinking_tokens":3,"cache_read_tokens":40}`), "antigravity")
+	if cached.Cached == nil || *cached.Cached != 40 || *cached.Output != 5 {
+		t.Fatalf("%+v", cached)
+	}
+	// thinking_tokens belongs to Antigravity's report only.
+	codex := readUsage(json.RawMessage(`{"input_tokens":5,"output_tokens":2,"thinking_tokens":3,"cached_input_tokens":1}`), "codex")
+	if codex.Output == nil || *codex.Output != 2 {
+		t.Fatalf("%+v", codex)
+	}
+}

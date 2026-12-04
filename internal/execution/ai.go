@@ -15,17 +15,27 @@ import (
 )
 
 func (e *Executor) callAIOnce(ctx context.Context, d Descriptor, r *journal.Record, prompt string, review bool, files []string) (providers.Answer, error) {
-	current := e.Config
-	fresh, refreshErr := e.operationalConfig(ctx)
-	if refreshErr != nil {
-		return providers.Answer{}, refreshErr
+	fresh, err := e.operationalConfig(ctx)
+	if err != nil {
+		return providers.Answer{}, err
 	}
+	return e.callAIWithSettings(ctx, d, r, prompt, review, files, fresh)
+}
+
+func (e *Executor) callAIWithSettings(ctx context.Context, d Descriptor, r *journal.Record, prompt string, review bool, files []string, fresh Configuration) (providers.Answer, error) {
+	current := e.Config
 	current.Settings = fresh.Settings
 	baseProvider := r.Provider
 	if !review {
 		baseProvider = implementationProvider(d, r)
 	}
-	provider, model, effort, err := current.SettingsFor(baseProvider, d.Tier, review)
+	var provider, model, effort string
+	var err error
+	if review && d.reviewer != "" {
+		provider, model, effort, err = current.ReviewSettings(d.reviewer, d.Tier)
+	} else {
+		provider, model, effort, err = current.SettingsFor(baseProvider, d.Tier, review)
+	}
 	if err != nil {
 		return providers.Answer{}, err
 	}
@@ -158,7 +168,7 @@ const selfValidationReporting = "未実行・未完了の検証をpassedにし�
 
 const testQualityCriteria = "品質に寄与しないテストは、D1: 資料・指示文・Skill・README・プロンプトの文言の有無の照合だけ、D2: ソースコードを文字列・構文木として読み書き方を確かめるだけ、D3: 別のテストが既に同じ経路・同じ入力の種類を検証する重複、D4: 定数・構造体の写しやテスト用補助関数自体など製品の挙動を通らない試験、D5: 検証が実質無い、または環境変数を条件にskip・早期returnして通常の検証で走らない（計測に限らない）、条件なしにskipされる試験、D6: 削除済み機能・一回限りの移行の痕跡や旧実装との一致だけを確かめるものです。"
 
-const docQualityCriteria = "資料（README・docs・Skill・AGENTS.md）には、今の仕様・契約・運用手順と、後から変更する人の判断に要る制約・理由だけを書きます。変更範囲を広げた理由、導入順、検証で流したテストや結果、移植しなかった経緯、旧版との違い、特定のIssueや記録だけに関わる注意など、そのPRでしか意味のない内容は資料に書かず実装報告に書きます。既存の記述が古くなったら末尾へ書き足さず該当箇所を書き換え、関係する節へ置きます。"
+const docQualityCriteria = "資料（README・docs・Skill・AGENTS.md）には、今の仕様・契約・運用手順と、後から変更する人の判断に要る制約・理由だけを書きます。変更範囲を広げた理由、導入順、検証で流したテストや結果、移植しなかった経緯、旧版との違い、特定のIssueや記録だけに関わる注意など、そのPRでしか意味のない内容は資料に書かず実装報告に書きます。既存の記述が古くなったら末尾へ書き足さず該当箇所を書き換え、関係する節へ置きます。内部手順・定数・版は複製せず正本の資料・コードへリンクします。暫定互換を置くときは終了条件を記録し、導入元の完了を確認できた場合だけ削除します。"
 
 const reviewScopeCriteria = "受入条件、回帰、セキュリティ、データ損失、公開API/設定/DBの非互換、停止・復旧を検査します。"
 

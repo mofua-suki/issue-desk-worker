@@ -43,6 +43,11 @@ func xcodeRules() string {
 	q := strconv.Quote
 	rules := "(allow user-preference-read) (allow system-info) (allow file-read* (subpath \"/Library/Preferences\"))\n" +
 		"(allow file-write* (literal \"/dev/dtracehelper\") (literal \"/dev/tty\"))\n"
+	// XCUITest allocates a pseudo-terminal; only terminals carrying the sandbox
+	// extension belong to this sandbox, not other users' terminal sessions.
+	rules += "(allow pseudo-tty)\n" +
+		"(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n" +
+		"(allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n"
 	for _, dir := range darwinUserDirs() {
 		rules += "(allow file-read* (subpath " + q(dir) + "))\n"
 	}
