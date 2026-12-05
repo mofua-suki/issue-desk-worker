@@ -3,6 +3,7 @@
 package redact
 
 import (
+	"os"
 	"regexp"
 	"strings"
 )
@@ -38,4 +39,19 @@ func Secret(s, secret string) string {
 // Short fragments do not count.
 func HasCredential(s, secret string) bool {
 	return secret != "" && strings.Contains(s, secret) || credentialTokens.MatchString(s)
+}
+
+var urlCredentials = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^\s/]+@`)
+var privateKey = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)`)
+var homePath = regexp.MustCompile(`/(?:Users|home)/[^/\s:]+`)
+
+// Diagnostic sanitizes untrusted runner output before publication.
+func Diagnostic(s string) string {
+	s = privateKey.ReplaceAllString(s, Mark)
+	s = urlCredentials.ReplaceAllString(s, `${1}`+Mark+`@`)
+	s = Known(s)
+	if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
+		s = strings.ReplaceAll(s, home, "~")
+	}
+	return homePath.ReplaceAllString(s, "~")
 }

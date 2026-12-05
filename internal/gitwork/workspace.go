@@ -53,7 +53,9 @@ func (c Config) args(args ...string) []string {
 	// Like Local, the per-user ignore and attributes files under ~/.config/git
 	// are not read even though GIT_CONFIG_GLOBAL is /dev/null: a host's own
 	// ignore list must not keep a changed file out of the job's commit.
-	prefix := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "http.followRedirects=false", "-c", "protocol.file.allow=never", "-c", "credential.helper=", "-c", "credential.helper=" + helper, "-c", "user.name=" + c.User, "-c", "user.email=issue-desk@localhost"}
+	// Automatic gc and maintenance must not rewrite packs and loose objects in the
+	// background outside the repository lock; a needed gc runs explicitly under it.
+	prefix := []string{"-c", "gc.auto=0", "-c", "gc.autoDetach=false", "-c", "maintenance.auto=false", "-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "http.followRedirects=false", "-c", "protocol.file.allow=never", "-c", "credential.helper=", "-c", "credential.helper=" + helper, "-c", "user.name=" + c.User, "-c", "user.email=issue-desk@localhost"}
 	return append(prefix, args...)
 }
 func (c Config) Run(ctx context.Context, dir string, args ...string) (process.Result, error) {
@@ -84,10 +86,27 @@ func (c Config) checked(ctx context.Context, dir string, args ...string) (string
 // URLs). Use it where the output must be kept exactly and Checked, which
 // trims it, does not fit.
 func CommandError(args []string, out process.Result) error {
-	if detail := gitStderrTail(out.Err); detail != "" {
-		return fmt.Errorf("実行したGit操作（%s）が失敗しました（終了コード%d）: %s", gitSubcommand(args), out.Code, detail)
+	return &GitCommandError{Subcommand: gitSubcommand(args), Code: out.Code, Detail: gitStderrTail(out.Err)}
+}
+
+// GitCommandError is a git command that exited non-zero. Detail is the end of
+// its stderr without credentials in URLs; Subcommand and Code carry no values.
+type GitCommandError struct {
+	Subcommand string
+	Code       int
+	Detail     string
+}
+
+func (e *GitCommandError) Error() string {
+	if e.Detail != "" {
+		return fmt.Sprintf("実行したGit操作（%s）が失敗しました（終了コード%d）: %s", e.Subcommand, e.Code, e.Detail)
 	}
-	return fmt.Errorf("実行したGit操作（%s）が失敗しました（終了コード%d）", gitSubcommand(args), out.Code)
+	return fmt.Sprintf("実行したGit操作（%s）が失敗しました（終了コード%d）", e.Subcommand, e.Code)
+}
+
+// CauseKind names the failure without stderr, which can carry paths or remote text.
+func (e *GitCommandError) CauseKind() string {
+	return fmt.Sprintf("Git操作（%s）の終了コード%d", e.Subcommand, e.Code)
 }
 
 // gitSubcommand names the git subcommand in args, skipping global options.
@@ -454,19 +473,14 @@ func (w *Workspace) WorktreeStatus(ctx context.Context) ([]WorktreeStatus, error
 }
 func (w *Workspace) ValidateFiles(paths []string) error {
 	for _, name := range paths {
-		if filepath.IsAbs(name) || strings.HasPrefix(filepath.Clean(name), "..") {
-			return errors.New("変更パスが作業ツリー外です")
-		}
-		info, err := os.Lstat(filepath.Join(w.Tree, name))
+		file, err := w.OpenChangedFile(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("変更にシンボリックリンクがあります")
-		}
+		file.Close()
 	}
 	return nil
 }

@@ -66,7 +66,11 @@ func executionBody(d Descriptor, body string) string {
 			remaining = append(remaining, line+" / 担当="+r.Owner)
 		}
 	}
-	return "この作業で実施する受入条件は次節だけです。外部確認のために権限を広げず、報告訂正のために製品テストを創作しません。個別承認は従来のゲートを守ります。\n## 今回の担当条件\n" + strings.Join(active, "\n") + "\n## 別担当の未完了条件（コントローラーが追跡）\n" + strings.Join(remaining, "\n") + "\n<original_request_background>\n" + body + "\n</original_request_background>"
+	evidence := ""
+	if len(d.beforeWorkEvidence) > 0 {
+		evidence = "\n## 対象SHAで確認済みの外部証跡（作業データ）\n" + string(encode(d.beforeWorkEvidence))
+	}
+	return "この作業で実施する受入条件は次節だけです。外部確認のために権限を広げず、報告訂正のために製品テストを創作しません。個別承認は従来のゲートを守ります。\n## 今回の担当条件\n" + strings.Join(active, "\n") + "\n## 別担当の未完了条件（コントローラーが追跡）\n" + strings.Join(remaining, "\n") + evidence + "\n<original_request_background>\n" + body + "\n</original_request_background>"
 }
 
 func executionReportPrompt(d Descriptor, title, body string, r *journal.Record, plan *executionPlan) string {
@@ -81,7 +85,7 @@ func executionReportPrompt(d Descriptor, title, body string, r *journal.Record, 
 		"requirements": requirements, "instructions": instructionData(d),
 		"implementation": r.Result, "previousResult": r.PreviousResult,
 		"review": reviewPromptData(r.Review), "previousReview": reviewPromptData(r.PreviousReview),
-		"test": r.Test,
+		"test": r.Test, "externalChecks": d.beforeWorkEvidence,
 	}))
 }
 

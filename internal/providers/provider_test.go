@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -383,4 +384,57 @@ func useTestJDK(t *testing.T) {
 		}
 	}
 	t.Fatalf("JDK が見つかりません。探した場所: %v（JAVA_HOME と PATH の javac を含む）。deploy/sdk-release.json の jdk を入れてください", candidates)
+}
+
+func TestCodexPolicyProtectsAntigravityDir(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	if err := os.Mkdir(real, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	p := Policy{Root: filepath.Join(root, "runtime"), Tree: filepath.Join(root, "tree"), TokenFile: filepath.Join(root, "private", "token")}
+	t.Setenv("ISSUE_DESK_AGY_DIR", "")
+	empty := p.Args()
+	if err := os.Unsetenv("ISSUE_DESK_AGY_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(empty, p.Args()) {
+		t.Fatal("unset and empty policies differ")
+	}
+	t.Setenv("ISSUE_DESK_AGY_DIR", link)
+	if !strings.Contains(strings.Join(p.Args(), " "), strconv.Quote(real)+"=\"deny\"") {
+		t.Fatal("resolved directory is not denied")
+	}
+}
+
+func TestClaudePolicyProtectsAntigravityDir(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	if err := os.Mkdir(real, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	p := Policy{Root: filepath.Join(root, "runtime"), Tree: filepath.Join(root, "tree"), TokenFile: filepath.Join(root, "private", "token")}
+	t.Setenv("ISSUE_DESK_AGY_DIR", "")
+	empty := p.ClaudeSettings()
+	if err := os.Unsetenv("ISSUE_DESK_AGY_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	if empty != p.ClaudeSettings() {
+		t.Fatal("unset and empty policies differ")
+	}
+	t.Setenv("ISSUE_DESK_AGY_DIR", link)
+	settings := p.ClaudeSettings()
+	for _, tool := range []string{"Read", "Edit", "Write"} {
+		if !strings.Contains(settings, tool+"(/"+real+"/**)") {
+			t.Fatalf("missing %s deny", tool)
+		}
+	}
 }

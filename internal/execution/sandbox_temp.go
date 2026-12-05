@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"issue-desk-worker/internal/process"
+	"issue-desk-worker/internal/providers"
 )
 
 func removeSandboxTemp(root string) error { return tempdir.Remove(root) }
@@ -32,7 +33,38 @@ func sweepStaleTemps(runtimeDir string) error {
 	if tmpfs := os.Getenv("ISSUE_DESK_SANDBOX_TMPFS_DIR"); filepath.IsAbs(tmpfs) {
 		dirs = append(dirs, tmpfs)
 	}
+	if protected := providers.AntigravityDir(); protected != "" {
+		safe := dirs[:0]
+		for _, dir := range dirs {
+			resolved, err := resolveExistingAncestors(dir)
+			if err == nil && !containsPath(resolved, protected) && !containsPath(protected, resolved) {
+				safe = append(safe, dir)
+			}
+		}
+		dirs = safe
+	}
 	return tempdir.Sweep(dirs, []string{".test-*", ".sandbox-*", "_isolation_check-*"})
+}
+
+func resolveExistingAncestors(value string) (string, error) {
+	absolute, err := filepath.Abs(value)
+	if err != nil {
+		return "", err
+	}
+	parent, suffix := absolute, ""
+	for {
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			return filepath.Join(resolved, suffix), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		next := filepath.Dir(parent)
+		if next == parent {
+			return "", os.ErrNotExist
+		}
+		suffix = filepath.Join(filepath.Base(parent), suffix)
+		parent = next
+	}
 }
 
 // A candidate must be a private tmpfs directory with enough initial headroom.
@@ -52,12 +84,22 @@ func makeSandboxTemp(runtimeDir, tree, tokenFile string, allowTmpfs bool) (strin
 			}
 		}
 	}
-	temp, err := os.MkdirTemp(filepath.Join(runtimeDir, "workspaces"), ".test-")
+	disk := filepath.Join(runtimeDir, "workspaces")
+	if protected := providers.AntigravityDir(); protected != "" {
+		resolved, err := resolveExistingAncestors(disk)
+		if err != nil {
+			return "", false, fmt.Errorf("resolve sandbox temp directory: %w", err)
+		}
+		if containsPath(resolved, protected) || containsPath(protected, resolved) {
+			return "", false, fmt.Errorf("no safe disk sandbox temp directory: overlaps Antigravity directory")
+		}
+	}
+	temp, err := os.MkdirTemp(disk, ".test-")
 	return temp, false, err
 }
 
 func sandboxTempSeparate(candidate, runtimeDir, tree, tokenFile string) bool {
-	protected := []string{tree, filepath.Dir(tokenFile), filepath.Join(runtimeDir, "state"), filepath.Join(runtimeDir, "control"), os.Getenv("CODEX_HOME"), os.Getenv("CLAUDE_CONFIG_DIR")}
+	protected := []string{tree, filepath.Dir(tokenFile), filepath.Join(runtimeDir, "state"), filepath.Join(runtimeDir, "control"), os.Getenv("CODEX_HOME"), os.Getenv("CLAUDE_CONFIG_DIR"), providers.AntigravityDir()}
 	if home, err := os.UserHomeDir(); err == nil {
 		protected = append(protected, home)
 	}

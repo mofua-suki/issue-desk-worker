@@ -167,6 +167,29 @@ func TestExecuteNamesFailedGitStep(t *testing.T) {
 	}
 }
 
+func TestExecuteRedactsGitStderrBeforeTruncation(t *testing.T) {
+	root := t.TempDir()
+	token := "custom-" + strings.Repeat("tokenpart", 55)
+	keyBody := strings.Repeat("privatepart", 50)
+	key := "-----BEGIN " + "PRIVATE KEY-----\n" + keyBody + "\n-----END " + "PRIVATE KEY-----"
+	tokenFile := filepath.Join(root, "token")
+	if err := os.WriteFile(tokenFile, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git := filepath.Join(root, "git")
+	a := &Runner{Root: root, Config: fleetconfig.Configuration{Fleet: fleetconfig.Fleet{Git: git, WorkerTokenFile: tokenFile, GiteaURL: "https://git.invalid"}}}
+	for _, secret := range []string{key, token} {
+		output := secret + "\nfetch failed"
+		if err := os.WriteFile(git, []byte("#!/bin/sh\ncat >&2 <<'END_OUTPUT'\n"+output+"\nEND_OUTPUT\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		result := a.execute(context.Background(), "owner/project", nativetest.Target{Host: "apple", Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Tree: strings.Repeat("c", 40)}, fleetconfig.Repository{})
+		if result.Status != "unrunnable" || !strings.Contains(result.Message, "Git準備（init）") || !strings.Contains(result.Message, "fetch failed") || strings.Contains(result.Message, "tokenpart") || strings.Contains(result.Message, "privatepart") {
+			t.Fatalf("Git失敗の診断が安全に保持されていません: %+v", result)
+		}
+	}
+}
+
 func TestNativeExecutionExitCodes(t *testing.T) {
 	root := t.TempDir()
 	tree := strings.Repeat("c", 40)

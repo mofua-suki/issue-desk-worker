@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"issue-desk-worker/internal/gitea"
+	"issue-desk-worker/internal/gitwork"
 )
 
 // directMergeRequest は、マージ依頼できる直接PRのブランチと依頼を用意する。
@@ -385,5 +387,186 @@ func TestManualMergeTransientSafety(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 同じ確定的な原因で結果を出せない失敗が3回続くと、依頼を理由付きの failed で終え、受付へ送る。
+// 応答の本文が毎回変わっても同じ原因として数え、Gitの取得の拒否も数える。確定的でない失敗は数えない。
+func TestManualMergePermanentFailureLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override func(f *pipelineFixture, calls *int) func(http.ResponseWriter, *http.Request) bool
+		want     string
+		limited  bool
+	}{
+		{
+			name: "PR取得の403（64KiBを超え、毎回変わる本文）",
+			override: func(f *pipelineFixture, calls *int) func(http.ResponseWriter, *http.Request) bool {
+				return func(w http.ResponseWriter, r *http.Request) bool {
+					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/repos/owner/project/pulls/1" {
+						return false
+					}
+					*calls++
+					w.WriteHeader(403)
+					fmt.Fprintf(w, `{"trace":"%d-%s","message":"forbidden %d"}`, *calls, strings.Repeat("x", 70<<10), *calls)
+					return true
+				}
+			},
+			want:    "HTTP 403",
+			limited: true,
+		},
+		{
+			name: "Gitのupload-packの403",
+			override: func(f *pipelineFixture, calls *int) func(http.ResponseWriter, *http.Request) bool {
+				return func(w http.ResponseWriter, r *http.Request) bool {
+					if strings.HasPrefix(r.URL.Path, "/api/") || !strings.Contains(r.URL.RawQuery+r.URL.Path, "git-upload-pack") {
+						return false
+					}
+					*calls++
+					w.WriteHeader(403)
+					return true
+				}
+			},
+			want:    "認証・権限で拒否されました",
+			limited: true,
+		},
+		{
+			name: "PR取得の503は数えない",
+			override: func(f *pipelineFixture, calls *int) func(http.ResponseWriter, *http.Request) bool {
+				return func(w http.ResponseWriter, r *http.Request) bool {
+					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/repos/owner/project/pulls/1" {
+						return false
+					}
+					*calls++
+					w.WriteHeader(503)
+					return true
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPipeline(t, "approve")
+			p := directMergeRequest(t, f, "130-aabbccdd")
+			f.NextRequest = &p.Request
+			f.Executor.Config.Assignments.Implementers = map[string][]string{p.Request.Repo: {"fixture"}}
+			calls := 0
+			f.GiteaOverride = tc.override(f, &calls)
+			for round := 1; round <= permanentFailureLimit+1; round++ {
+				f.Executor.requestsNext = time.Time{}
+				err := f.Executor.ProcessRequestsFor(context.Background(), []string{p.Request.Repo})
+				saved, loadErr := f.Executor.loadRequest(p.Request)
+				if loadErr != nil {
+					t.Fatal(loadErr)
+				}
+				if !tc.limited {
+					if err == nil || len(saved.Result) != 0 || saved.FailureCount != 0 || len(f.RequestPosts) != 0 {
+						t.Fatalf("round %d: 確定的でない失敗を数えました: err=%v saved=%+v posts=%v", round, err, saved, f.RequestPosts)
+					}
+					continue
+				}
+				if round < permanentFailureLimit {
+					if err == nil || len(saved.Result) != 0 || saved.FailureCount != round || !strings.Contains(saved.FailureCause, tc.want) || len(f.RequestPosts) != 0 {
+						t.Fatalf("round %d: err=%v saved=%+v posts=%v", round, err, saved, f.RequestPosts)
+					}
+					continue
+				}
+				if round == permanentFailureLimit && err != nil {
+					t.Fatalf("round %d: %v", round, err)
+				}
+				var result struct{ Status, Message string }
+				if json.Unmarshal(saved.Result, &result) != nil || saved.Stage != "result" || result.Status != "failed" || !strings.Contains(result.Message, tc.want) || !strings.Contains(result.Message, "3回") {
+					t.Fatalf("round %d: stage=%s result=%s", round, saved.Stage, saved.Result)
+				}
+				if strings.Contains(result.Message, "forbidden") || strings.Contains(result.Message, "xxxx") {
+					t.Fatalf("応答の本文が理由に入りました: %s", result.Message)
+				}
+				if len(f.RequestResults) == 0 || string(f.RequestResults[len(f.RequestResults)-1]) != string(saved.Result) {
+					t.Fatalf("受付へ送っていません: %s", f.RequestResults)
+				}
+				if f.MergePosts != 0 {
+					t.Fatalf("マージを送りました: %d", f.MergePosts)
+				}
+			}
+			if calls == 0 {
+				t.Fatal("想定した失敗を起こしていません")
+			}
+		})
+	}
+}
+
+// 確定的でない失敗（429・5xx・通信断・時間切れ・取消・Gitの通信障害）は原因にせず、回数を変えない。
+func TestManualMergeTransientFailuresAreNotCounted(t *testing.T) {
+	for name, err := range map[string]error{
+		"429":        &gitea.Error{Status: 429, Call: "GET /repos/{owner}/{repo}/pulls/{index}"},
+		"500":        &gitea.Error{Status: 500, Call: "GET /repos/{owner}/{repo}/pulls/{index}"},
+		"502":        fmt.Errorf("PRを読めません: %w", &gitea.Error{Status: 502}),
+		"通信断":        &gitea.UnreachableError{Call: "GET /repos/{owner}/{repo}/pulls/{index}", Kind: "connection reset"},
+		"時間切れ":       fmt.Errorf("PRを読めません: %w", context.DeadlineExceeded),
+		"取消":         context.Canceled,
+		"Gitの名前解決失敗": &gitwork.GitCommandError{Subcommand: "fetch", Code: 128, Detail: "fatal: unable to access 'https://example.invalid/': Could not resolve host: example.invalid"},
+		"Gitの時間切れ":   &gitwork.GitCommandError{Subcommand: "fetch", Code: 128, Detail: "fatal: unable to access: Operation timed out after 30000 milliseconds"},
+	} {
+		if cause := permanentCause(err); cause != "" {
+			t.Errorf("%s: 確定的な原因として数えました: %s", name, cause)
+		}
+	}
+}
+
+// 制御用ミラーの失敗（復元不能・特定不能・段つき）は原因が空で、直接マージ依頼が3回で failed にならない。
+func TestManualMergeMirrorFailureIsNotCounted(t *testing.T) {
+	staged := &gitwork.MirrorFailure{Stage: "修復後のfsck", Tail: "error: broken", Err: gitwork.ErrMirrorCorrupt}
+	unidentified := &gitwork.MirrorFailure{Stage: "破損箇所の特定", Err: gitwork.ErrMirrorUnidentified}
+	for name, mirrorErr := range map[string]error{
+		"復元不能":    gitwork.ErrMirrorCorrupt,
+		"段つき復元不能": fmt.Errorf("作業ツリーを開けません: %w", staged),
+		"特定不能":    unidentified,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if cause := permanentCause(mirrorErr); cause != "" {
+				t.Fatalf("確定的な原因として数えました: %s", cause)
+			}
+			f := newPipeline(t, "approve")
+			p := directMergeRequest(t, f, "132-aabbccdd")
+			if err := f.Executor.saveRequest(p); err != nil {
+				t.Fatal(err)
+			}
+			for round := 1; round <= permanentFailureLimit+1; round++ {
+				result, err := f.Executor.recordRequestFailure(p, mirrorErr)
+				if err != nil || result != nil {
+					t.Fatalf("round %d: failed にしました: result=%v err=%v", round, result, err)
+				}
+			}
+			saved, err := f.Executor.loadRequest(p.Request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.FailureCount != 0 || saved.FailureCause != "" || saved.Stage == "result" {
+				t.Fatalf("失敗を数えました: %+v", saved)
+			}
+		})
+	}
+}
+
+// マージを送った後（posted）の失敗は結果不明なので、確定的な拒否でも数えず、failed にしない。
+func TestManualMergePostedFailureIsNotCounted(t *testing.T) {
+	f := newPipeline(t, "approve")
+	p := directMergeRequest(t, f, "131-aabbccdd")
+	p.Stage = "posted"
+	if err := f.Executor.saveRequest(p); err != nil {
+		t.Fatal(err)
+	}
+	refused := &gitea.Error{Status: 403, Call: "GET /repos/{owner}/{repo}/pulls/{index}"}
+	for round := 1; round <= permanentFailureLimit+1; round++ {
+		result, err := f.Executor.recordRequestFailure(p, refused)
+		if err != nil || result != nil {
+			t.Fatalf("round %d: 送信後の失敗を数えました: result=%v err=%v", round, result, err)
+		}
+	}
+	saved, err := f.Executor.loadRequest(p.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Stage != "posted" || saved.FailureCount != 0 || saved.FailureCause != "" {
+		t.Fatalf("送信後の記録を変えました: %+v", saved)
 	}
 }

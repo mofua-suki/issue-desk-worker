@@ -110,10 +110,11 @@ func verifyRecoveryUntracked(ctx context.Context, tree, paths string) error {
 		if name == "" {
 			continue
 		}
-		path := filepath.Join(tree, name)
-		if filepath.IsAbs(name) || strings.HasPrefix(filepath.Clean(name), "..") {
+		clean := filepath.Clean(name)
+		if filepath.IsAbs(name) || clean == ".." || strings.HasPrefix(clean, "../") || clean == "." {
 			return errors.New("復旧元の変更パスが不正です")
 		}
+		path := filepath.Join(tree, name)
 		if err := cleanupDirectory(filepath.Dir(path)); err != nil {
 			return err
 		}

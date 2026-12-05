@@ -9,6 +9,11 @@ import (
 
 // open retries required continuations and checks ownership before each retry.
 func (o *continuationOpen) open(config gitwork.Config) (*gitwork.Workspace, error, error) {
+	if o.r.PendingRecovery != nil || o.r.Recovery != nil {
+		if err := gitwork.PrepareRecoveryMirror(o.ctx, config, o.d.Repo); err != nil {
+			return nil, err, nil
+		}
+	}
 	if o.r.PendingRecovery != nil {
 		return o.recoverWorkspace(config)
 	}

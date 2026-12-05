@@ -118,8 +118,27 @@ func TestDoctorOnlyReadsConfiguration(t *testing.T) {
 	if code := c.Run(context.Background(), []string{"doctor", "--config", file}); code != 0 || calls.Load() != 1 {
 		t.Fatal(code, calls.Load())
 	}
-	if envelope(t, out)["configVersion"] != "v" {
+	v := envelope(t, out)
+	if v["workerId"] != "test" || v["configVersion"] != "v" || v["configurationVersion"] != "c" {
 		t.Fatal(out.String())
+	}
+	if _, ok := v["status"]; ok {
+		t.Fatal("doctor成功時にstatusが含まれます", out.String())
+	}
+	if _, ok := v["body"]; ok {
+		t.Fatal("doctor成功時にbodyが含まれます", out.String())
+	}
+}
+func TestGetSuccessReturnsStatusAndBody(t *testing.T) {
+	c, file, out, _ := commandFor(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"number":7}`)
+	})
+	if code := c.Run(context.Background(), []string{"get", "--config", file, "--path", "/api/issue?number=7"}); code != 0 {
+		t.Fatal(code)
+	}
+	v := envelope(t, out)
+	if v["status"] != json.Number("200") || v["bodyType"] != "json" || v["body"].(map[string]any)["number"] != json.Number("7") {
+		t.Fatal(v)
 	}
 }
 func TestResponseSecretsAreRedactedWithoutLosingNumbers(t *testing.T) {

@@ -246,6 +246,23 @@ func (e *Executor) finish(r *journal.Record, status, reason, summary string, vie
 		}
 		result["questions"] = []string{}
 	}
+	if status == "held" && reason == "question" {
+		// 待機の原因は Worker が保持する値だけを既存の欄へ載せ、推測で補わない。
+		var implementation Implementation
+		if json.Unmarshal(r.Result, &implementation) == nil {
+			if len(implementation.Questions) > 0 {
+				for i, question := range implementation.Questions {
+					implementation.Questions[i] = e.redact(question)
+				}
+				result["questions"] = clipQuestions(implementation.Questions)
+			}
+			if hasJSON(implementation.Incomplete) {
+				if incomplete := clipIncomplete(implementation.Incomplete, e.redact); incomplete != nil {
+					result["incomplete"] = incomplete
+				}
+			}
+		}
+	}
 	if status == "merged" && r.PR > 0 && gitwork.ValidSHA(r.Head) {
 		result["mergeCommit"] = r.Head
 	}
@@ -284,6 +301,12 @@ func (e *Executor) finish(r *journal.Record, status, reason, summary string, vie
 	}
 	if view == nil {
 		view = map[string]any{}
+	}
+	// 受付は view を合成して取り込むので、question・prerequisite_missing の保留でない終わり方では null にして前回の値を消す。
+	if status == "held" && isQuestionHoldReason(reason) {
+		view["questionHoldCause"] = questionHoldCause(reason, view, r.Result)
+	} else {
+		view["questionHoldCause"] = nil
 	}
 	// 受付は view を合成して取り込むので、未完了の保留でない終わり方では目印を null にして前回の値を消す。
 	if _, ok := view["incompleteHold"]; !ok {

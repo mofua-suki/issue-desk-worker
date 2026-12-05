@@ -31,7 +31,10 @@ if [ -n "$unformatted" ]; then
   printf 'gofmtが必要です:\n%s\n' "$unformatted" >&2
   exit 1
 fi
+"$GO" run ./cmd/check-test-quality
+GO="$GO" "$GO" run ./cmd/check-ai-usage-boundary
 GO="$GO" sh scripts/check-go-quality.sh
+sh scripts/check-docs.sh
 "$GO" vet ./...
 # 検証全体の上限15分を考慮し、各パッケージの既定のテスト期限を12分にする。
 # 引数があるとき（テストの絞り込みなど）は、そのまま1回で流す。組に分けたまま全テストに付けるフラグ

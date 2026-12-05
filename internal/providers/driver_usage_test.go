@@ -453,3 +453,87 @@ func TestCallCodexUsageMissingInfo(t *testing.T) {
 	a := callCodexUsage(t, "abc", action)
 	checkCodexTokens(t, a.Usage, &codexUsagePoint{600, 500, 30})
 }
+
+// The intake weighs an Antigravity row only when cacheReadTokens is known, and
+// stops automatic continuation when no row of the step can be weighed. The
+// usage below is the shape agy prints with --output-format json.
+func TestAntigravityUsageReadsCacheReadAndThinkingTokens(t *testing.T) {
+	root := antigravityOutput(`{"conversation_id":"ba0e7ec2-33a1-4ee8-a56c-c6b86ecefe82","status":"SUCCESS","response":"OK\n","duration_seconds":3.06,"num_turns":1,"usage":{"input_tokens":10121,"output_tokens":29,"thinking_tokens":27,"cache_read_tokens":0,"total_tokens":10150}}`)
+	var answer Answer
+	antigravityMetadata(root, &answer)
+	u := answer.Usage
+	if u.Input == nil || *u.Input != 10121 || u.Cached == nil || *u.Cached != 0 || u.Output == nil || *u.Output != 56 {
+		t.Fatalf("Antigravityの使用量を読み落としました: %+v", u)
+	}
+	cached := readUsage(json.RawMessage(`{"input_tokens":5,"output_tokens":2,"thinking_tokens":3,"cache_read_tokens":40}`), "antigravity")
+	if cached.Cached == nil || *cached.Cached != 40 || *cached.Output != 5 {
+		t.Fatalf("%+v", cached)
+	}
+	// thinking_tokens belongs to Antigravity's report only.
+	codex := readUsage(json.RawMessage(`{"input_tokens":5,"output_tokens":2,"thinking_tokens":3,"cached_input_tokens":1}`), "codex")
+	if codex.Output == nil || *codex.Output != 2 {
+		t.Fatalf("%+v", codex)
+	}
+}
+
+func TestAntigravityCallsImplementation(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/antigravity/plain.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, value string
+		want        *int64
+	}{
+		{"positive", "7", int64Ptr(7)}, {"zero", "0", int64Ptr(0)},
+		{"missing", "", nil}, {"null", "null", nil}, {"negative", "-1", nil},
+		{"fraction", "1.5", nil}, {"string", `"1"`, nil}, {"overflow", "9223372036854775808", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, fail := range []bool{false, true} {
+				root := t.TempDir()
+				tree := filepath.Join(root, "runtime", "workspaces", "job")
+				if err := os.MkdirAll(tree, 0700); err != nil {
+					t.Fatal(err)
+				}
+				policy := Policy{Root: filepath.Join(root, "runtime"), Tree: tree, TokenFile: filepath.Join(root, "private", "token")}
+				settings := filepath.Join(root, "agy", "settings.json")
+				if err := PrepareAntigravity(settings, policy); err != nil {
+					t.Fatal(err)
+				}
+				var output map[string]json.RawMessage
+				if err := json.Unmarshal(fixture, &output); err != nil {
+					t.Fatal(err)
+				}
+				if tc.value != "" {
+					output["num_turns"] = json.RawMessage(tc.value)
+				}
+				data, err := json.Marshal(output)
+				if err != nil {
+					t.Fatal(err)
+				}
+				file := filepath.Join(root, "output.json")
+				if err := os.WriteFile(file, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				exe := filepath.Join(root, "provider")
+				exit := "0"
+				if fail {
+					exit = "1"
+				}
+				if err := os.WriteFile(exe, []byte("#!/bin/sh\ncat '"+file+"'\nexit "+exit+"\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				a, err := Call(context.Background(), Request{Settings: Settings{Provider: "antigravity", Model: "fixture"}, Policy: policy, Antigravity: exe, AntigravitySettings: settings})
+				if (err != nil) != fail {
+					t.Fatalf("fail=%v: %v", fail, err)
+				}
+				if (a.Usage.Calls == nil) != (tc.want == nil) || (tc.want != nil && *a.Usage.Calls != *tc.want) {
+					t.Fatalf("fail=%v calls=%v want=%v", fail, a.Usage.Calls, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func int64Ptr(n int64) *int64 { return &n }

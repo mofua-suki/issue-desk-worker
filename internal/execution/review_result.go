@@ -284,6 +284,27 @@ func boundFinalResult(epoch int64, state *intake.State) error {
 		}
 	}
 	if !fits() {
+		// 省けない欄が大きいときは、待機原因を残り容量に収まるまで縮める。
+		shrinkWaitCause(result, fits, func() { state.Result = encode(result) })
+	}
+	if !fits() && state.Status == "held" && state.HoldReason == "question" {
+		// Retry from the report before any omissions when the extra cause cannot fit.
+		var legacy map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(packed))
+		decoder.UseNumber()
+		if err := decoder.Decode(&legacy); err != nil {
+			return err
+		}
+		_, hasQuestions := legacy["questions"]
+		_, hasIncomplete := legacy["incomplete"]
+		if hasQuestions || hasIncomplete {
+			delete(legacy, "questions")
+			delete(legacy, "incomplete")
+			state.Result = encode(legacy)
+			return boundFinalResult(epoch, state)
+		}
+	}
+	if !fits() {
 		// 省けない保持データだけで result の上限を超える保留・失敗の報告は、本文の上限内なら
 		// これまでどおり送る（受付が断る点は変わらない）。マージ完了と権限承認待ちは
 		// 記録を残して失敗にする。

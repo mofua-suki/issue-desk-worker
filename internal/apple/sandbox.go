@@ -58,11 +58,11 @@ func (a *Runner) profile(tree, home string, policies ...fleetconfig.Repository) 
 
 func (a *Runner) runSandbox(ctx context.Context, tree string, command []string, timeout time.Duration, policies ...fleetconfig.Repository) (process.Result, error) {
 	if len(command) == 0 {
-		return process.Result{}, errors.New("testCommandがありません")
+		return process.Result{}, errors.New("sandbox起動: testCommandがありません")
 	}
 	home, err := os.MkdirTemp(a.Root, testHomePrefix)
 	if err != nil {
-		return process.Result{}, err
+		return process.Result{}, fmt.Errorf("一時領域の作成: %w", err)
 	}
 	defer removeTemp(home)
 	// Resolve /var -> /private/var before writing a sandbox profile.
@@ -74,12 +74,12 @@ func (a *Runner) runSandbox(ctx context.Context, tree string, command []string, 
 	}
 	roots, err := a.toolRoots(policy)
 	if err != nil {
-		return process.Result{}, err
+		return process.Result{}, fmt.Errorf("SDK検査: %w", err)
 	}
 	// Copies live in the disposable HOME, never hardlink host SDK files.
 	copies, err := copyAppleSDKs(roots, home)
 	if err != nil {
-		return process.Result{}, err
+		return process.Result{}, fmt.Errorf("SDKコピー: %w", err)
 	}
 	aliases := policy.NativeToolRoots
 	policy.NativeToolRoots = copies
@@ -97,7 +97,7 @@ func (a *Runner) runSandbox(ctx context.Context, tree string, command []string, 
 	path := "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
 	shims, err := writeXcodeShims(home)
 	if err != nil {
-		return process.Result{}, err
+		return process.Result{}, fmt.Errorf("sandbox準備: %w", err)
 	}
 	path = shims + ":" + path
 	for _, root := range copies {
@@ -108,14 +108,21 @@ func (a *Runner) runSandbox(ctx context.Context, tree string, command []string, 
 		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(policy.Name)))
 		cache = filepath.Join(a.Root, "repository-cache", digest)
 		if err = os.MkdirAll(cache, 0700); err != nil {
-			return process.Result{}, err
+			return process.Result{}, fmt.Errorf("sandbox準備: %w", err)
 		}
 	}
 	profile := a.profile(tree, home, policy)
 	profile += "\n(allow file-read* file-write* (subpath " + strconv.Quote(cache) + "))\n"
 	args := []string{"-p", profile, "--"}
 	args = append(args, command...)
-	return process.Run(ctx, a.sandbox, args, process.Options{KillGroupOnExit: true, Dir: tree, Timeout: timeout, Env: map[string]string{"PATH": path, "PUB_CACHE": cache, "XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_CONFIG_HOME": filepath.Join(home, ".config"), "HOME": home, "TMPDIR": home, "CODEX_HOME": "", "CLAUDE_CONFIG_DIR": "", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}})
+	out, runErr := process.Run(ctx, a.sandbox, args, process.Options{KillGroupOnExit: true, Dir: tree, Timeout: timeout, Env: map[string]string{"PATH": path, "PUB_CACHE": cache, "XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_CONFIG_HOME": filepath.Join(home, ".config"), "HOME": home, "TMPDIR": home, "CODEX_HOME": "", "CLAUDE_CONFIG_DIR": "", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}})
+	if runErr != nil {
+		return out, fmt.Errorf("sandbox起動: %w", runErr)
+	}
+	if !out.Started {
+		return out, errors.New("sandbox起動に失敗しました")
+	}
+	return out, nil
 }
 
 func (a *Runner) toolRoots(policy fleetconfig.Repository) ([]string, error) {

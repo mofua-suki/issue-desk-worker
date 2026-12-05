@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"issue-desk-worker/internal/cause"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -433,7 +434,16 @@ func readUsage(raw json.RawMessage, provider string) Usage {
 		}
 		return nil
 	}
-	u := Usage{Input: read("input_tokens", "inputTokens", "prompt_tokens", "promptTokenCount"), Output: read("output_tokens", "outputTokens", "completion_tokens", "candidatesTokenCount"), Cached: read("cached_input_tokens", "cache_read_input_tokens", "cacheReadTokens", "cachedTokens", "cachedContentTokenCount"), CacheWrite: read("cache_creation_input_tokens", "cacheWriteTokens")}
+	u := Usage{Input: read("input_tokens", "inputTokens", "prompt_tokens", "promptTokenCount"), Output: read("output_tokens", "outputTokens", "completion_tokens", "candidatesTokenCount"), Cached: read("cached_input_tokens", "cache_read_input_tokens", "cache_read_tokens", "cacheReadTokens", "cachedTokens", "cachedContentTokenCount"), CacheWrite: read("cache_creation_input_tokens", "cacheWriteTokens")}
+	// Antigravity's --output-format json reports thinking_tokens apart from
+	// output_tokens; the intake counts both as output, as it does for its own
+	// Antigravity calls.
+	if provider == "antigravity" && u.Output != nil {
+		if thinking := read("thinking_tokens"); thinking != nil && *u.Output <= math.MaxInt64-*thinking {
+			total := *u.Output + *thinking
+			u.Output = &total
+		}
+	}
 	return u
 }
 func nonnegativeInt(raw json.RawMessage) *int64 {
@@ -522,7 +532,7 @@ func antigravityConfig(r Request) ([]any, error) {
 	if !have["command(*)"] {
 		return nil, errors.New("Antigravityのシェル拒否設定がありません")
 	}
-	for _, dir := range append(protected(r.Policy), filepath.Dir(r.AntigravitySettings), "/data/agy") {
+	for _, dir := range antigravityProtectedDirectories(r.Policy, r.AntigravitySettings) {
 		for _, tool := range []string{"read_file", "write_file"} {
 			if !have[tool+"("+filepath.ToSlash(filepath.Clean(dir))+")"] {
 				return nil, errors.New("Antigravityの資格情報保護が不足しています")

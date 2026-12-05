@@ -100,6 +100,12 @@ func (e *Executor) execute(ctx context.Context, job intake.Job, fence func(conte
 		return intake.State{}, errors.New("保存済み仕事の対象が一致しません")
 	}
 	r.IntakeMergeRecovery = false
+	if job.LeaseEpoch > r.Epoch && resumesBeforeWork(d, r) {
+		if err := fence(ctx); err != nil {
+			return intake.State{}, err
+		}
+		r.Stage, r.FinalState, r.FinalReported, r.FinalReportEpoch = "implement", nil, false, 0
+	}
 	pendingExecutionReport := r.ExecutionReportPending && r.ExecutionPlanSHA == field[string](d.View, "executionPlanSHA")
 	if (r.Stage == "done" || !r.FinalReported) && hasJSON(r.FinalState) && r.Generation == d.Generation && !pendingExecutionReport {
 		var out intake.State
@@ -132,7 +138,7 @@ func (e *Executor) execute(ctx context.Context, job intake.Job, fence func(conte
 	r.ExecutionPlan, r.ExecutionPlanSHA = d.View["executionPlan"], field[string](d.View, "executionPlanSHA")
 	trackFailureRecord(ctx, r)
 	if d.Provider == "" {
-		return e.finish(r, "held", "question", "受付の実行先が指定されていません", nil)
+		return e.finish(r, "held", "question", "受付の実行先が指定されていません", map[string]any{"questionHoldCause": questionHoldCauseProviderUnassigned})
 	}
 	publication, finalPublication := selectFinalApprovalPublication(d)
 	var workspace *gitwork.Workspace
@@ -527,6 +533,22 @@ func (e *Executor) applyExecutionPlan(ctx context.Context, d *Descriptor, r *jou
 	for _, requirement := range plan.Requirements {
 		code = code || requirement.EvidenceKind == "fixed_test"
 		report = report || requirement.EvidenceKind == "report_comment"
+	}
+	required := plan.beforeWork(code, report)
+	if field[bool](d.View, "executionBeforeWork") && len(required) > 0 && (!code || r.Stage == "implement" && r.PR == 0) {
+		snapshot, err := workspace.Snapshot(ctx)
+		if err != nil {
+			return fail(err)
+		}
+		evidence, ready := beforeWorkEvidence(*d, required, snapshot.Head)
+		if !ready {
+			if err := fence(ctx); err != nil {
+				return fail(err)
+			}
+			r.Head, r.Base = snapshot.Head, snapshot.Base
+			return stop(e.finish(r, "held", "review_held", "対象SHAの外部確認がそろってから処理を始めます。", map[string]any{"executionWait": executionBeforeWork}))
+		}
+		d.beforeWorkEvidence = evidence
 	}
 	if !code {
 		snapshot, err := workspace.Snapshot(ctx)

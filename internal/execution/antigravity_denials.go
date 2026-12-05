@@ -2,6 +2,7 @@ package execution
 
 import (
 	"encoding/json"
+	"issue-desk-worker/internal/providers"
 	"net/url"
 	"os"
 	"path"
@@ -42,7 +43,7 @@ func agyCovers(root, target string) bool {
 func (e *Executor) classifyAGYDenials(denied []json.RawMessage) denialKinds {
 	kinds := denialKinds{}
 	root := path.Clean(comparableAGYPath(filepath.Join(e.Config.RuntimeDir, "workspaces")))
-	protected := []string{filepath.Dir(e.Config.WorkerTokenFile), filepath.Join(e.Config.RuntimeDir, "state"), filepath.Join(e.Config.RuntimeDir, "control"), "/data/agy"}
+	protected := []string{filepath.Dir(e.Config.WorkerTokenFile), filepath.Join(e.Config.RuntimeDir, "state"), filepath.Join(e.Config.RuntimeDir, "control"), "/data/agy", providers.AntigravityDir()}
 	if e.Config.Antigravity != nil {
 		p := filepath.Dir(e.Config.Antigravity.SettingsFile)
 		protected = append(protected, p)
@@ -115,19 +116,34 @@ func (e *Executor) classifyAGYDenials(denied []json.RawMessage) denialKinds {
 		if !ok {
 			continue
 		}
-		file = comparableAGYPath(file)
-		if file == "" {
+		if strings.TrimSpace(file) == "" {
 			kinds.Pathless++
 			continue
 		}
-		target := file
-		if !strings.HasPrefix(file, "/") && !lowerDrivePattern.MatchString(file) {
-			target = root + "/" + file
+		rawPath := strings.TrimSpace(file)
+		if strings.HasPrefix(strings.ToLower(rawPath), "file://") {
+			rawPath = rawPath[7:]
+			if decoded, err := url.PathUnescape(rawPath); err == nil {
+				rawPath = decoded
+			}
+		}
+		target := comparableAGYPath(rawPath)
+		if target == "" {
+			kinds.Pathless++
+			continue
+		}
+		if !strings.HasPrefix(target, "/") && !lowerDrivePattern.MatchString(target) {
+			rawPath = filepath.Join(e.Config.RuntimeDir, "workspaces", rawPath)
+			target = root + "/" + target
 		}
 		target = path.Clean(target)
+		resolvedTarget := target
+		if resolved, err := resolveExistingAncestors(rawPath); err == nil {
+			resolvedTarget = path.Clean(comparableAGYPath(resolved))
+		}
 		inside := agyCovers(root, target)
 		for _, folder := range protected {
-			if agyCovers(path.Clean(comparableAGYPath(folder)), target) {
+			if folder != "" && (agyCovers(path.Clean(comparableAGYPath(folder)), target) || agyCovers(path.Clean(comparableAGYPath(folder)), resolvedTarget)) {
 				inside = false
 				break
 			}
