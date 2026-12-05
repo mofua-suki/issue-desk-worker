@@ -138,3 +138,127 @@ func TestSandboxTempNotReusedAcrossRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxTempSeparateProtectsAntigravityDir(t *testing.T) {
+	e, r, root := sandboxPlacementFixture(t)
+	base, err := os.MkdirTemp("/dev/shm", "agy-placement-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(base)
+	protected := filepath.Join(base, "protected")
+	child := filepath.Join(protected, "child")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(protected, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ISSUE_DESK_AGY_DIR", link)
+	for _, candidate := range []string{base, protected, child} {
+		if sandboxTempSeparate(candidate, e.Config.RuntimeDir, r.Tree, e.Config.WorkerTokenFile) {
+			t.Fatalf("overlap accepted: %s", candidate)
+		}
+		t.Setenv("ISSUE_DESK_SANDBOX_TMPFS_DIR", candidate)
+		temp, _ := placementRun(t, e, r)
+		if filepath.Dir(temp) != filepath.Join(e.Config.RuntimeDir, "workspaces") {
+			t.Fatalf("fallback: %s", temp)
+		}
+	}
+	other := filepath.Join(base, "other")
+	if err := os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !sandboxTempSeparate(other, e.Config.RuntimeDir, r.Tree, e.Config.WorkerTokenFile) {
+		t.Fatal("separate candidate rejected")
+	}
+	t.Setenv("ISSUE_DESK_AGY_DIR", "")
+	empty := sandboxTempSeparate(protected, e.Config.RuntimeDir, r.Tree, e.Config.WorkerTokenFile)
+	if err := os.Unsetenv("ISSUE_DESK_AGY_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	if !empty || empty != sandboxTempSeparate(protected, e.Config.RuntimeDir, r.Tree, e.Config.WorkerTokenFile) {
+		t.Fatal("empty and unset differ")
+	}
+}
+
+func TestStartupSweepPreservesAntigravityCredentials(t *testing.T) {
+	e, r, root := sandboxPlacementFixture(t)
+	for _, mode := range []string{"same", "ancestor", "workspace"} {
+		t.Run(mode, func(t *testing.T) {
+			base := filepath.Join(root, mode)
+			protected := filepath.Join(base, ".test-credentials")
+			candidate := base
+			if mode == "same" {
+				protected = base
+				candidate = base
+			}
+			if mode == "workspace" {
+				protected = filepath.Join(e.Config.RuntimeDir, "workspaces", ".test-credentials")
+			}
+			if err := os.MkdirAll(filepath.Join(protected, ".test-nested"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(protected, ".test-nested", "auth")
+			if err := os.WriteFile(file, []byte("synthetic"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("ISSUE_DESK_AGY_DIR", protected)
+			t.Setenv("ISSUE_DESK_SANDBOX_TMPFS_DIR", candidate)
+			if err := sweepStaleTemps(e.Config.RuntimeDir); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(file)
+			if err != nil || string(data) != "synthetic" {
+				t.Fatalf("credential changed: %q %v", data, err)
+			}
+			if mode != "workspace" {
+				temp, _ := placementRun(t, e, r)
+				if filepath.Dir(temp) != filepath.Join(e.Config.RuntimeDir, "workspaces") {
+					t.Fatalf("fallback: %s", temp)
+				}
+			}
+		})
+	}
+}
+
+func TestSandboxRejectsProtectedDiskTemp(t *testing.T) {
+	for _, mode := range []string{"same", "ancestor", "descendant", "symlink"} {
+		t.Run(mode, func(t *testing.T) {
+			e, r, root := sandboxPlacementFixture(t)
+			workspace := filepath.Join(e.Config.RuntimeDir, "workspaces")
+			protected := workspace
+			switch mode {
+			case "ancestor":
+				protected = e.Config.RuntimeDir
+			case "descendant":
+				protected = filepath.Join(workspace, "credentials")
+			case "symlink":
+				protected = filepath.Join(root, "linked-workspace")
+				if err := os.Symlink(workspace, protected); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.MkdirAll(protected, 0700); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(root, "executed")
+			if err := os.WriteFile(e.Config.Codex, []byte("#!/bin/sh\ntouch "+strconv.Quote(marker)+"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("ISSUE_DESK_AGY_DIR", protected)
+			t.Setenv("ISSUE_DESK_SANDBOX_TMPFS_DIR", "")
+			if _, err := e.sandbox(context.Background(), r, []string{"/bin/true"}, 10); err == nil {
+				t.Fatal("sandbox started with overlapping protected directory")
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("sandbox executable ran: %v", err)
+			}
+			matches, err := filepath.Glob(filepath.Join(workspace, ".test-*"))
+			if err != nil || len(matches) != 0 {
+				t.Fatalf("temporary directories created: %v (%v)", matches, err)
+			}
+		})
+	}
+}

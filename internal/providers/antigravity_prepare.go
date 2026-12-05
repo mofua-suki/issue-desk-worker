@@ -22,7 +22,7 @@ func PrepareAntigravity(file string, p Policy) error {
 	} else if !os.IsNotExist(err) {
 		return errors.New("Antigravity設定を読めません")
 	}
-	folders := append(protected(p), filepath.Dir(file), "/data/agy")
+	folders := antigravityProtectedDirectories(p, file)
 	root := filepath.Join(p.Root, "workspaces")
 	deny := []string{"command(*)"}
 	for _, folder := range folders {
@@ -54,4 +54,13 @@ func PrepareAntigravity(file string, p Policy) error {
 		return errors.New("Antigravity設定を書けません")
 	}
 	return err
+}
+
+func antigravityProtectedDirectories(p Policy, settings string) []string {
+	profile := filepath.Dir(settings)
+	folders := append(protected(p), profile, "/data/agy")
+	if resolved := resolveExistingAncestors(profile); resolved != profile {
+		folders = append(folders, resolved)
+	}
+	return folders
 }

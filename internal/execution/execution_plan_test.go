@@ -713,3 +713,79 @@ func executionReportFixture(t *testing.T) (*pipelineFixture, Descriptor, *journa
 	}
 	return f, d, r
 }
+
+func TestExecutionWaitsForRequiredExternalEvidence(t *testing.T) {
+	for _, mode := range []string{"implementation", "report"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPipeline(t, "approve")
+			kind, owner, phase := "fixed_test", "implementer", "verification"
+			if mode == "report" {
+				kind, owner, phase = "report_comment", "reporter", "report"
+			}
+			planJob(f, kind, owner, phase)
+			var d Descriptor
+			if err := json.Unmarshal(f.Job.Raw, &d); err != nil {
+				t.Fatal(err)
+			}
+			plan := field[executionPlan](d.View, "executionPlan")
+			check := executionRequirement{ID: "precheck", Criterion: "実測照合", Owner: "controller", Phase: "implementation", Method: "対象版を確認", Expected: "一致", EvidenceKind: "external_check"}
+			if mode == "report" {
+				check.Phase = "deployment"
+			} else {
+				later := check
+				later.ID, later.Phase = "later", "deployment"
+				plan.Requirements = append(plan.Requirements, later)
+			}
+			plan.Requirements = append(plan.Requirements, check)
+			d.View["executionPlan"] = encode(plan)
+			d.View["executionBeforeWork"] = encode(true)
+			f.Job.Raw = encode(d)
+			fence := func(context.Context) error { return nil }
+			original := f.Executor.Call
+			calls := 0
+			f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+				calls++
+				if !req.Review && !strings.Contains(req.Prompt, "確認実測の証跡") {
+					t.Fatal("対象SHAの証跡がAI入力にない")
+				}
+				if mode == "report" {
+					if !req.Policy.ReadOnly {
+						t.Fatal("報告が読み取り専用ではない")
+					}
+					return providers.Answer{JSON: encode(Implementation{Status: "completed", Summary: "訂正: 観測した版を照合しました"})}, nil
+				}
+				return original(ctx, req)
+			}
+			first, err := f.Executor.Execute(t.Context(), f.Job, fence)
+			if err != nil || first.Status != "held" || first.HeadSHA == "" || calls != 0 {
+				t.Fatal(first, err, calls)
+			}
+			var view map[string]json.RawMessage
+			if err = json.Unmarshal(first.View, &view); err != nil || field[string](view, "executionWait") != executionBeforeWork {
+				t.Fatal(view, err)
+			}
+			d.HeadSHA, d.Branch = first.HeadSHA, first.Branch
+			d.View["executionWait"] = view["executionWait"]
+			receipt := executionReceipt{Requirement: "precheck", Generation: &d.Generation, RecordID: "controller:nas:1", PlanSHA: field[string](d.View, "executionPlanSHA"), Head: strings.Repeat("b", 40), Status: "passed", Source: "controller", Detail: "確認実測の証跡"}
+			d.View["executionReceipts"] = encode([]executionReceipt{receipt})
+			f.Job.Raw = encode(d)
+			f.Job.LeaseEpoch++
+			f.CurrentLeaseEpoch = f.Job.LeaseEpoch
+			f.CurrentView = d.View
+			wrongHead, err := f.Executor.Execute(t.Context(), f.Job, fence)
+			if err != nil || wrongHead.Status != "held" || calls != 0 {
+				t.Fatal(wrongHead, err, calls)
+			}
+			receipt.Head = d.HeadSHA
+			d.View["executionReceipts"] = encode([]executionReceipt{receipt})
+			f.Job.Raw = encode(d)
+			f.Job.LeaseEpoch++
+			f.CurrentLeaseEpoch = f.Job.LeaseEpoch
+			f.CurrentView = d.View
+			result, err := f.Executor.Execute(t.Context(), f.Job, fence)
+			if err != nil || result.Status != "merged" || calls == 0 || (mode == "report" && calls != 1) {
+				t.Fatalf("status=%s reason=%s err=%v calls=%d", result.Status, result.HoldReason, err, calls)
+			}
+		})
+	}
+}

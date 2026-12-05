@@ -8,10 +8,61 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"issue-desk-worker/internal/providers"
 )
+
+func TestNoDiffCloseSmoke(t *testing.T) {
+	const criterion = "feature.txtを生成する"
+	f := newPipeline(t, "approve")
+	f.AllowUsage = true
+	f.Executor.Config.Repositories[0].TestCommand = fixtureShellCommand(f, "true")
+	f.Executor.Config.Repositories[0].AutoMerge = false
+	patches, implementations := 0, 0
+	f.GiteaOverride = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/api/v1/repos/owner/project/issues/7" {
+			return false
+		}
+		if r.Method == "PATCH" {
+			patches++
+			fmt.Fprint(w, `{"state":"closed"}`)
+			return true
+		}
+		fmt.Fprint(w, `{"number":7,"title":"Implement feature","body":"受入条件: feature.txtを生成する","state":"open","user":{"login":"issue-desk-intake"}}`)
+		return true
+	}
+	original := f.Executor.Call
+	f.Executor.Call = func(ctx context.Context, req providers.Request) (providers.Answer, error) {
+		a, err := original(ctx, req)
+		if err != nil {
+			return a, err
+		}
+		if !req.Review {
+			implementations++
+			if implementations == 1 {
+				if err := os.Remove(filepath.Join(req.Policy.Tree, "feature.txt")); err != nil {
+					t.Fatal(err)
+				}
+			} else if implementations == 2 && !strings.Contains(req.Prompt, criterion) {
+				t.Error("未達条件が2回目の実装に渡っていない")
+			}
+		} else if implementations == 1 {
+			var review map[string]any
+			if err := json.Unmarshal(a.JSON, &review); err != nil {
+				t.Fatal(err)
+			}
+			review["acceptanceEvidence"] = []acceptanceEvidence{{Criterion: criterion, Evidence: ""}}
+			a.JSON = encode(review)
+		}
+		return a, nil
+	}
+	state, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
+	if err != nil || patches != 0 || state.Status == "merged" || implementations < 2 {
+		t.Fatalf("state=%s patches=%d implementations=%d err=%v", state.Status, patches, implementations, err)
+	}
+}
 
 func noDiffInterrupted(t *testing.T) (*pipelineFixture, *int, *int, *string) {
 	t.Helper()

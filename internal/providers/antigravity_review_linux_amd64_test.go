@@ -49,7 +49,7 @@ func TestAntigravityReviewSyntheticCLI(t *testing.T) {
 set -eu
 for last do :; done
 case "$last" in
-  --version) printf '%s\n' 1.2.9; exit ;;
+  --version) printf '%s\n' 1.5.13; exit ;;
 esac
 printf '%s\0' "$@" > "$0.args"
 while [ "$1" != --bind ]; do shift; done
@@ -58,6 +58,11 @@ review_profile=$2
 [ "$4" = --ro-bind ]
 [ "$5" = "$review_profile/settings.json" ]
 [ "$6" = /home/node/.gemini/antigravity-cli/settings.json ]
+[ "$7" = --dir ]
+[ "$8" = /home/node/.gemini/config/agents ]
+[ "$9" = --ro-bind ]
+grep -qx 'tools: \[\]' "${10}"
+[ "${11}" = /home/node/.gemini/config/agents/issue-desk-read-only-review.md ]
 [ -s "$review_profile/settings.json" ]
 cp "$review_profile/settings.json" "$0.settings"
 [ "$(cat "$review_profile/antigravity-oauth-token")" = 'synthetic marker' ]
@@ -67,6 +72,7 @@ printf '%s' refreshed > "$review_profile/antigravity-oauth-token"
 mkdir "$review_profile/brain"
 IFS= read -r input
 case "$input" in
+  *'/workspaces/.review/'*) exit 4 ;;
   *'+synthetic change'*) ;;
   *) exit 3 ;;
 esac
@@ -92,7 +98,8 @@ printf '%s\n' '{"event":"init"}' '{"event":"step_update","step_update":{"step_ty
 	}
 	box := agyReviewSandbox{Launcher: launcher, Binary: filepath.Join(root, "synthetic-cli")}
 	request := Request{Review: true, Settings: Settings{Provider: "antigravity", Model: "fixture"}, Policy: policy,
-		AntigravitySettings: settings, Session: "existing-session", Timeout: 10 * time.Second}
+		AntigravitySettings: settings, Session: "existing-session", Timeout: 10 * time.Second,
+		Prompt: "review " + patch}
 	answer, err := runAntigravityReview(t.Context(), request, box, profile)
 	if err != nil || string(answer.JSON) != agyFixtureAnswer || answer.Session != "" {
 		t.Fatalf("synthetic review failed: outcome=%q err=%v", answer.Outcome, err)
@@ -144,7 +151,7 @@ printf '%s\n' '{"event":"init"}' '{"event":"step_update","step_update":{"step_ty
 	includes("--chdir", "/workspace")
 	includes("--tmpfs", "/home/node/.gemini/config")
 	includes("--ro-bind", box.Binary, "/antigravity", "--remount-ro", "/", "/antigravity")
-	includes("--model", "fixture", "--new-project", "--disable-slash-commands", "--json-schema", string(Schema(true)))
+	includes("--model", "fixture", "--agent", agyReviewAgent, "--new-project", "--disable-slash-commands", "--json-schema", string(Schema(true)))
 	bind := slices.Index(args, "--bind")
 	if bind < 0 || args[bind+1] == profile || filepath.Dir(filepath.Dir(args[bind+1])) != temp {
 		t.Fatal("review did not use a fresh profile")

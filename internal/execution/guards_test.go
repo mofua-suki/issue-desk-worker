@@ -3,13 +3,17 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"issue-desk-worker/internal/gitwork"
 	"issue-desk-worker/internal/jobspec"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestPermissionApprovalRequiresSameHeadAndCompleteSet(t *testing.T) {
@@ -365,5 +369,170 @@ func TestSQLGuardQuotedDocumentPaths(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// specialPendingFixture supplies an explicit change list, including paths Git may omit.
+func specialPendingFixture(t *testing.T, tree, name string) *gitwork.Workspace {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "git")
+	body := "#!/bin/sh\nfor arg do\n if [ \"$arg\" = ls-files ]; then printf '%s\\0' '" + name + "'; fi\ndone\n"
+	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	w := &gitwork.Workspace{Config: gitwork.Config{Git: script}, Tree: tree}
+	paths, err := w.Pending(context.Background())
+	if err != nil || len(paths) != 1 || paths[0] != name {
+		t.Fatalf("pending list: %q %v", paths, err)
+	}
+	return w
+}
+
+func TestValidatePendingRejectsFIFO(t *testing.T) {
+	tree := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(tree, "pipe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := specialPendingFixture(t, tree, "pipe")
+	done := make(chan error, 1)
+	go func() { done <- (&Executor{}).validatePending(context.Background(), w) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("FIFO was accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("FIFO validation blocked")
+	}
+}
+
+func TestValidatePendingRejectsSymlinkParents(t *testing.T) {
+	// The link target holds the configured secret, so reading it would surface
+	// as a pendingCredentialError or leak the value into the error. This does
+	// not depend on atime, which noatime mounts such as tmpfs never update.
+	const secret = "synthetic-link-target-secret-0123456789"
+	tree := t.TempDir()
+	for _, target := range []string{filepath.Join(tree, "inside"), t.TempDir()} {
+		if err := os.MkdirAll(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target, "file"), []byte(secret), 0600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(tree, "link")
+		// A link inside the tree is relative so that it exercises
+		// RESOLVE_NO_SYMLINKS; RESOLVE_BENEATH alone already refuses the
+		// absolute link to the outside target.
+		dest := target
+		if rel, err := filepath.Rel(tree, target); err == nil && !strings.HasPrefix(rel, "..") {
+			dest = rel
+		}
+		if err := os.Symlink(dest, link); err != nil {
+			t.Fatal(err)
+		}
+		w := specialPendingFixture(t, tree, "link/file")
+		err := (&Executor{secret: secret}).validatePending(context.Background(), w)
+		if err == nil {
+			t.Fatal("parent symlink accepted")
+		}
+		var credential *pendingCredentialError
+		if errors.As(err, &credential) || strings.Contains(err.Error(), secret) {
+			t.Fatalf("link target was read: %v", err)
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestValidatePendingRegularAndDeletedFiles(t *testing.T) {
+	tree := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", tree).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s %v", out, err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "deleted"), []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", tree, "add", "deleted")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add: %s %v", out, err)
+	}
+	if err := os.Remove(filepath.Join(tree, "deleted")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "regular"), []byte("normal change"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := &gitwork.Workspace{Config: gitwork.Config{Git: "git"}, Tree: tree}
+	paths, err := w.Pending(context.Background())
+	if err != nil || !slices.Contains(paths, "deleted") || !slices.Contains(paths, "regular") {
+		t.Fatalf("pending: %q %v", paths, err)
+	}
+	if err := (&Executor{}).validatePending(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A directory moved outside the tree while validatePending resolves a path
+// must never expose content that only existed outside the tree.
+func TestValidatePendingIgnoresContentOfDirectoryMovedOutside(t *testing.T) {
+	base := t.TempDir()
+	tree := filepath.Join(base, "tree")
+	inside := filepath.Join(tree, "a")
+	outside := filepath.Join(base, "moved")
+	if err := os.MkdirAll(inside, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const secret = "synthetic-outside-secret-0123456789"
+	replace := func(dir, content string) error {
+		tmp := filepath.Join(dir, ".tmp")
+		if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
+			return err
+		}
+		return os.Rename(tmp, filepath.Join(dir, "file"))
+	}
+	if err := replace(inside, "normal change"); err != nil {
+		t.Fatal(err)
+	}
+	w := specialPendingFixture(t, tree, "a/file")
+	stop := make(chan struct{})
+	moverDone := make(chan error, 1)
+	go func() {
+		// The secret file is created only after the directory left the tree
+		// and is replaced before it returns, so it is never reachable inside.
+		for {
+			select {
+			case <-stop:
+				moverDone <- nil
+				return
+			default:
+			}
+			for _, step := range []func() error{
+				func() error { return os.Rename(inside, outside) },
+				func() error { return replace(outside, secret) },
+				func() error { return replace(outside, "normal change") },
+				func() error { return os.Rename(outside, inside) },
+			} {
+				if err := step(); err != nil {
+					moverDone <- err
+					return
+				}
+			}
+		}
+	}()
+	e := &Executor{secret: secret}
+	deadline := time.Now().Add(5 * time.Second)
+	for i := 0; i < 2000 && time.Now().Before(deadline); i++ {
+		err := e.validatePending(context.Background(), w)
+		var credential *pendingCredentialError
+		if errors.As(err, &credential) || (err != nil && strings.Contains(err.Error(), secret)) {
+			close(stop)
+			<-moverDone
+			t.Fatalf("read content from outside the tree: %v", err)
+		}
+	}
+	close(stop)
+	if err := <-moverDone; err != nil {
+		t.Fatal(err)
 	}
 }

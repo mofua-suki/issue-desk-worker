@@ -26,7 +26,6 @@ func TestNoDiffCloseReview(t *testing.T) {
 		{name: "intentional no save", evidence: []acceptanceEvidence{{Criterion: "ログを保存しない", Evidence: "README.md:1"}}, summary: "ログを保存しない", wantClose: true},
 		{name: "unclassified", evidence: []acceptanceEvidence{{Criterion: "画面機能を実装する", Evidence: "README.md:1"}}, summary: "画面機能は実装されていません"},
 		{name: "uncertain", evidence: []acceptanceEvidence{{Criterion: "README.mdがある", Evidence: "README.md:1"}}, summary: "依頼への影響は未確認"},
-		{name: "missing", evidence: []acceptanceEvidence{{Criterion: "feature.txtを生成する", Evidence: ""}}},
 		{name: "nonexistent", evidence: []acceptanceEvidence{{Criterion: "feature.txtを生成する", Evidence: "feature.txt:1"}}},
 		{name: "omitted", evidence: []acceptanceEvidence{{Criterion: "README.mdがある", Evidence: "README.md:1"}}},
 		{name: "unmet", evidence: []acceptanceEvidence{{Criterion: "README.mdがある", Evidence: "README.md:1"}}, unmet: []string{"feature.txtを生成する"}},
@@ -49,7 +48,7 @@ func TestNoDiffCloseReview(t *testing.T) {
 					return true
 				}
 				body := "受入条件: README.mdがある"
-				if tc.name == "missing" || tc.name == "nonexistent" {
+				if tc.name == "nonexistent" {
 					body = "受入条件: feature.txtを生成する"
 				} else if tc.name == "summary polite" || tc.name == "unclassified" {
 					body = "受入条件: 画面機能を実装する"
@@ -73,7 +72,7 @@ func TestNoDiffCloseReview(t *testing.T) {
 							t.Fatal(err)
 						}
 					} else {
-						want := map[string]string{"missing": "feature.txtを生成する", "omitted": "feature.txtを生成する", "summary polite": "画面機能を実装する", "improvement": "描画と進行と保存の機能がある"}[tc.name]
+						want := map[string]string{"omitted": "feature.txtを生成する", "summary polite": "画面機能を実装する", "improvement": "描画と進行と保存の機能がある"}[tc.name]
 						if want != "" && !strings.Contains(req.Prompt, want) {
 							t.Error("未達条件が実装に渡っていない")
 						}

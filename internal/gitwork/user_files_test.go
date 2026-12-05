@@ -2,10 +2,14 @@ package gitwork
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // 実行PCの利用者の ~/.config/git/ignore と attributes は、仕事のGit操作に効かない。
@@ -88,5 +92,180 @@ func TestWorkspaceUnmergedListsConflicts(t *testing.T) {
 	paths, err := w.Unmerged(context.Background())
 	if err != nil || !slices.Equal(paths, []string{"a.txt"}) {
 		t.Fatalf("競合のファイル: %q %v", paths, err)
+	}
+}
+
+func TestValidateFilesRejectsFIFO(t *testing.T) {
+	tree := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(tree, "pipe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- (&Workspace{Tree: tree}).ValidateFiles([]string{"pipe"}) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("FIFO was accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("FIFO validation blocked")
+	}
+}
+
+func TestValidateFilesRejectsSymlinkParents(t *testing.T) {
+	tree := t.TempDir()
+	for _, target := range []string{filepath.Join(tree, "inside"), t.TempDir()} {
+		if err := os.MkdirAll(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target, "file"), []byte("synthetic content"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(tree, "link")
+		// A link inside the tree is relative so that it exercises
+		// RESOLVE_NO_SYMLINKS; RESOLVE_BENEATH alone already refuses the
+		// absolute link to the outside target.
+		dest := target
+		if rel, err := filepath.Rel(tree, target); err == nil && !strings.HasPrefix(rel, "..") {
+			dest = rel
+		}
+		if err := os.Symlink(dest, link); err != nil {
+			t.Fatal(err)
+		}
+		w := &Workspace{Tree: tree}
+		if err := w.ValidateFiles([]string{"link/file"}); err == nil {
+			t.Fatal("parent symlink accepted")
+		}
+		// No descriptor of the link target is handed out, so its content
+		// cannot be read. This does not rely on atime (noatime mounts).
+		file, err := w.OpenChangedFile("link/file")
+		if file != nil {
+			file.Close()
+			t.Fatal("opened the link target")
+		}
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("parent symlink not rejected: %v", err)
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOpenChangedFileRejectsMovedDirectory(t *testing.T) {
+	base := t.TempDir()
+	tree := filepath.Join(base, "tree")
+	parent := filepath.Join(tree, "parent")
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "moved")
+	if err := os.Rename(parent, outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "file"), []byte("synthetic outside content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, parent); err != nil {
+		t.Fatal(err)
+	}
+	file, err := (&Workspace{Tree: tree}).OpenChangedFile("parent/file")
+	if file != nil {
+		file.Close()
+		t.Fatal("opened file outside the tree")
+	}
+	if err == nil {
+		t.Fatal("accepted moved directory")
+	}
+}
+
+func TestValidateFilesRejectsLinkedOrMissingRoot(t *testing.T) {
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "file"), []byte("synthetic outside content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "tree")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tree := range []string{link, filepath.Join(base, "missing")} {
+		if err := (&Workspace{Tree: tree}).ValidateFiles([]string{"file"}); err == nil {
+			t.Fatalf("accepted root %s", tree)
+		}
+	}
+}
+
+func TestValidateFilesAcceptsFileReplacedByDirectory(t *testing.T) {
+	tree := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tree, "a"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "a", "b"), []byte("normal change"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Workspace{Tree: tree}).ValidateFiles([]string{"a", "a/b"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestChangedFilesAcceptDotDotPrefixName(t *testing.T) {
+	base := t.TempDir()
+	tree := filepath.Join(base, "tree")
+	outside := filepath.Join(base, "outside")
+	insideFile := filepath.Join(tree, "..foo", "file")
+	if err := os.MkdirAll(filepath.Dir(insideFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(insideFile, []byte("synthetic inside content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outside, "file")
+	if err := os.MkdirAll(outside, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideFile, []byte("synthetic outside content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &Workspace{Tree: tree}
+	if err := w.ValidateFiles([]string{"..foo/file"}); err != nil {
+		t.Fatalf("ValidateFiles rejected ..foo/file: %v", err)
+	}
+	file, err := w.OpenChangedFile("..foo/file")
+	if err != nil {
+		t.Fatalf("OpenChangedFile rejected ..foo/file: %v", err)
+	}
+	defer file.Close()
+	wantInfo, err := os.Stat(insideFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotInfo, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(wantInfo, gotInfo) {
+		t.Fatal("OpenChangedFile opened a different file")
+	}
+
+	if err := verifyRecoveryUntracked(context.Background(), tree, "..foo/file\x00"); err != nil {
+		t.Fatalf("verifyRecoveryUntracked rejected ..foo/file: %v", err)
+	}
+
+	for _, bad := range []string{"../outside/file", "..", ".", outsideFile} {
+		if f, err := w.OpenChangedFile(bad); err == nil {
+			f.Close()
+			t.Fatalf("OpenChangedFile accepted %q", bad)
+		} else if f != nil {
+			f.Close()
+			t.Fatalf("OpenChangedFile returned file for %q", bad)
+		}
+		if err := verifyRecoveryUntracked(context.Background(), tree, bad+"\x00"); err == nil {
+			t.Fatalf("verifyRecoveryUntracked accepted %q", bad)
+		}
 	}
 }

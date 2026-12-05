@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,13 +20,33 @@ import (
 
 const (
 	agyReviewCLI     = "/opt/agent-tools/lib/antigravity/antigravity"
-	agyReviewVersion = "1.2.9"
+	agyReviewVersion = "1.5.13"
 	agyTokenName     = "antigravity-oauth-token"
 	agyReviewBwrap   = "/opt/agent-tools/lib/antigravity/bwrap"
 	agyReviewHome    = "/home/node"
 	agyReviewProfile = agyReviewHome + "/.gemini/antigravity-cli"
 	agyReviewProject = "/workspace"
+
+	agyReviewConfig    = agyReviewHome + "/.gemini/config"
+	agyReviewAgent     = "issue-desk-read-only-review"
+	agyReviewAgentFile = agyReviewConfig + "/agents/" + agyReviewAgent + ".md"
 )
+
+const agyReviewAgentDefinition = `---
+name: issue-desk-read-only-review
+description: Review the supplied diff without external tools.
+tools: []
+mainAgent: true
+subagent: false
+commandExecutionPolicy: "off"
+---
+Review the supplied text and diff. Return a single JSON object conforming to the schema below.
+Include every required field. Do not put commentary or Markdown fences around the JSON.
+If the input does not establish a fact, record the uncertainty in the review.
+
+Review JSON Schema:
+
+`
 
 var errAgyReviewIsolation = errors.New("Antigravity独立レビューのプロセス隔離を確立できません")
 
@@ -119,16 +140,22 @@ func runAntigravityReview(ctx context.Context, r Request, box agyReviewSandbox, 
 		return Answer{}, errAgyReviewIsolation
 	}
 
+	agent := filepath.Join(scratch, agyReviewAgent+".md")
+	agentDefinition := append([]byte(agyReviewAgentDefinition), Schema(true)...)
+	if err := os.WriteFile(agent, agentDefinition, 0600); err != nil {
+		return Answer{}, errAgyReviewIsolation
+	}
 	// OAuth refresh and CLI state changes stay in this invocation's profile.
 	box.ProfileArgs = []string{"--bind", reviewProfile, agyReviewProfile,
-		"--ro-bind", settings, agyReviewProfile + "/settings.json"}
+		"--ro-bind", settings, agyReviewProfile + "/settings.json",
+		"--dir", filepath.Dir(agyReviewAgentFile), "--ro-bind", agent, agyReviewAgentFile}
 
 	request, err := json.Marshal(map[string]any{"event": "user", "message": map[string]string{"content": prompt}})
 	if err != nil {
 		return Answer{}, errAgyReviewIsolation
 	}
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json",
-		"--model", r.Settings.Model, "--new-project", "--disable-slash-commands", "--json-schema", string(Schema(true))}
+		"--model", r.Settings.Model, "--agent", agyReviewAgent, "--new-project", "--disable-slash-commands", "--json-schema", string(Schema(true))}
 	reviewCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result, runErr = box.run(reviewCtx, args, string(request)+"\n", r.Timeout, func(line string) {
@@ -187,7 +214,7 @@ func (box agyReviewSandbox) run(ctx context.Context, args []string, input string
 	}
 	mounts = append(mounts, "--dev", "/dev", "--tmpfs", "/tmp",
 		"--dir", agyReviewProject, "--chdir", agyReviewProject,
-		"--dir", agyReviewHome, "--tmpfs", agyReviewHome+"/.gemini/config")
+		"--dir", agyReviewHome, "--tmpfs", agyReviewConfig)
 	mounts = append(mounts, box.ProfileArgs...)
 	mounts = append(mounts, "--ro-bind", box.Binary, "/antigravity", "--remount-ro", "/", "/antigravity")
 	return process.Run(ctx, box.Launcher, append(mounts, args...), process.Options{
@@ -215,11 +242,11 @@ func agyReviewPrompt(r Request) (string, error) {
 		return "", errors.New("Antigravity独立レビューの差分を開けません")
 	}
 	defer root.Close()
-	var prompt strings.Builder
-	prompt.WriteString(r.Prompt)
-	prompt.WriteString("\nレビュー資料は以下の入力に含まれます。添付の差分を根拠にし、差分だけで確かめられない事柄を明記してください。\n")
+	const inlineReview = "この独立レビューで使える資料は、以下の入力に含まれる本文と差分だけです。差分資料の番号は参照用の見出しです。ツール、コマンド、ファイル参照、サブエージェントは呼び出さず、入力の中にある差分を直接読んでください。資料だけで確かめられない条件は、レビュー結果にその旨を記してください。\n\n"
+	reviewPrompt := r.Prompt
+	var materials strings.Builder
 	remaining := int64(maxPatchBytes)
-	for _, path := range r.Policy.ReadFiles {
+	for index, path := range r.Policy.ReadFiles {
 		name, err := filepath.Rel(dir, path)
 		if err != nil || !filepath.IsLocal(name) {
 			return "", errors.New("Antigravity独立レビューの資料が差分領域外にあります")
@@ -251,13 +278,15 @@ func agyReviewPrompt(r Request) (string, error) {
 		if err != nil || remaining < 0 {
 			return "", errors.New("Antigravity独立レビューの差分を入力上限内で読み込めません")
 		}
-		prompt.WriteString("\n差分ファイル " + path + "\n")
-		prompt.Write(data)
+		label := fmt.Sprintf("差分資料%d", index+1)
+		reviewPrompt = strings.ReplaceAll(reviewPrompt, path, label)
+		materials.WriteString("\n" + label + "\n")
+		materials.Write(data)
 	}
 	if len(r.Policy.ReadFiles) == 0 {
 		return "", errors.New("Antigravity独立レビューの差分がありません")
 	}
-	return prompt.String(), nil
+	return inlineReview + reviewPrompt + "\n" + materials.String(), nil
 }
 
 type agyReviewEvent struct {
@@ -300,7 +329,7 @@ func (event agyReviewEvent) forbidden() bool {
 				return true
 			}
 		case "step_update":
-			// Non-tool step types emitted by CLI 1.2.9.
+			// Recognized non-tool step types.
 			switch event.Step.Type {
 			case "user_input", "agent_response", "finish", "system_message", "checkpoint":
 			default:
@@ -327,23 +356,31 @@ var errAgyReviewTool = errors.New("Antigravity独立レビューのツール要�
 
 func agyReviewAnswer(r Request, result process.Result, runErr error) (Answer, error) {
 	answer := Answer{Elapsed: result.Elapsed, Outcome: "failed"}
-	if agyReviewWarning.MatchString(result.Err) {
-		return answer, errAgyReviewTool
-	}
 	var final map[string]json.RawMessage
 	seenResult := false
+	forbidden := agyReviewWarning.MatchString(result.Err)
+	duplicate := false
 	for line := range strings.SplitSeq(result.Out, "\n") {
 		event := parseAgyReviewEvent(line)
 		if event.forbidden() {
-			return answer, errAgyReviewTool
+			forbidden = true
 		}
 		if event.Event == "result" {
 			if seenResult {
-				return answer, errors.New("Antigravity独立レビューの回答が複数あります")
+				duplicate = true
 			}
 			seenResult = true
 			final = event.Result
 		}
+	}
+	if !duplicate && final != nil {
+		antigravityMetadata(final, &answer)
+	}
+	if forbidden {
+		return answer, errAgyReviewTool
+	}
+	if duplicate {
+		return answer, errors.New("Antigravity独立レビューの回答が複数あります")
 	}
 	diagnostic := result
 	if final != nil {
@@ -370,12 +407,34 @@ func agyReviewAnswer(r Request, result process.Result, runErr error) (Answer, er
 	if json.Unmarshal(final["response"], &response) != nil || strings.TrimSpace(response) == "" {
 		return answer, errors.New("Antigravity独立レビューの応答が空です")
 	}
-	antigravityMetadata(map[string]json.RawMessage{"usage": final["usage"]}, &answer)
 	data := final["structured_output"]
+	if len(data) == 0 {
+		data = agyReviewResponseJSON(response)
+	}
 	if err := Validate(data, true); err != nil {
 		return answer, errors.New("Antigravity独立レビューの回答がレビュースキーマに適合しません")
 	}
 	answer.JSON = data
 	answer.Outcome = "completed"
 	return answer, nil
+}
+
+// The CLI can repeat the same completed object in response when
+// structured_output is absent. Distinct or malformed results are ambiguous.
+func agyReviewResponseJSON(response string) json.RawMessage {
+	decoder := json.NewDecoder(strings.NewReader(response))
+	var first json.RawMessage
+	if err := decoder.Decode(&first); err != nil {
+		return nil
+	}
+	for {
+		var next json.RawMessage
+		err := decoder.Decode(&next)
+		if err == io.EOF {
+			return first
+		}
+		if err != nil || !bytes.Equal(first, next) {
+			return nil
+		}
+	}
 }

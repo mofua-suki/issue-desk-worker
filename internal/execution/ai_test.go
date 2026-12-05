@@ -286,7 +286,7 @@ func TestAntigravityAutomaticPreparation(t *testing.T) {
 				t.Fatal(err)
 			}
 			cli := filepath.Join(f.root, "fake-agy")
-			if err := os.WriteFile(cli, []byte("#!/bin/sh\nfor last do :; done\nif [ \"$last\" = --version ]; then echo 1.2.9; exit; fi\nprintf invoked > \"$0.marker\"\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\",\"structured_output\":{\"decision\":\"approve\",\"summary\":\"ok\",\"breaking\":false,\"tooLarge\":false,\"findings\":[],\"findingKinds\":[],\"findingSeverities\":[],\"findingSpecs\":[],\"followups\":[],\"improvements\":[],\"postMergeChecks\":[],\"userJudgments\":[],\"resolvableUncertainties\":[]}}}'\n"), 0700); err != nil {
+			if err := os.WriteFile(cli, []byte("#!/bin/sh\nfor last do :; done\nif [ \"$last\" = --version ]; then echo 1.5.13; exit; fi\nprintf invoked > \"$0.marker\"\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\",\"structured_output\":{\"decision\":\"approve\",\"summary\":\"ok\",\"breaking\":false,\"tooLarge\":false,\"findings\":[],\"findingKinds\":[],\"findingSeverities\":[],\"findingSpecs\":[],\"followups\":[],\"improvements\":[],\"postMergeChecks\":[],\"userJudgments\":[],\"resolvableUncertainties\":[]}}}'\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.MkdirAll(filepath.Join(f.Executor.Config.RuntimeDir, "workspaces", ".review", "1"), 0700); err != nil {

@@ -59,17 +59,19 @@ func (e *Executor) callReportCompletion(ctx context.Context, d Descriptor, r *jo
 
 func (e *Executor) callReportCompletionOnce(ctx context.Context, d Descriptor, r *journal.Record, request providers.Request) (providers.Answer, error) {
 	answer, callErr := e.Call(ctx, request)
+	size := callUsageSize(ctx, request.Prompt, false)
+	const step = "実装報告補完"
 	if err := e.recordCallHold(request, callErr); err != nil {
-		return providers.Answer{}, err
+		return providers.Answer{}, errors.Join(err, e.recordUsage(r, d, request.Settings, step, answer, size))
 	}
 	var limit *providers.UsageLimit
 	if errors.As(callErr, &limit) {
 		r.ProviderHold = e.providerHoldMarker(request.Settings.Provider, d.Generation)
 	}
 	if err := e.recordEnvironmentHold(callErr); err != nil {
-		return providers.Answer{}, err
+		return providers.Answer{}, errors.Join(err, e.recordUsage(r, d, request.Settings, step, answer, size))
 	}
-	if err := e.recordUsage(r, d, request.Settings, "実装報告補完", answer, callUsageSize(ctx, request.Prompt, false)); err != nil {
+	if err := e.recordUsage(r, d, request.Settings, step, answer, size); err != nil {
 		return providers.Answer{}, err
 	}
 	if callErr == nil && answer.Session != request.Session {

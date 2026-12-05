@@ -75,12 +75,13 @@ func TestNativeGateRequiresPublishedExactPassingResult(t *testing.T) {
 		"failure-test":         {"Flutterのテストに失敗しました。", "Flutterのテスト"},
 		"failure-build":        {"iPhoneシミュレーター向けのビルドに失敗しました。", "iPhoneシミュレーター向けのビルド"},
 		"failure-unknown":      {"未知の失敗", ""},
-		"failure-not-suffix":   {"Flutterのテストに失敗しました。 trailing", ""},
+		"failure-not-suffix":   {"Flutterのテストに失敗しました。 trailing", "Flutterのテスト"},
 		"failure-code":         {"ネイティブテストが不合格です（終了コード 3）: 任意の診断", "段不明、終了コード 3"},
+		"failure-redacted":     {"ネイティブテストが不合格です（終了コード 2）: Flutterのテストに失敗しました。 https:" + "//user:" + "pass" + "@extra:" + "word" + "@example.invalid /Users/alice/work " + "idk_" + strings.Repeat("a", 24) + " " + strings.Repeat("x", 2000), "Flutterのテスト、終了コード 2"},
 		"failure-code-stage":   {"ネイティブテストが不合格です（終了コード 12）: 任意の診断: Flutterのテストに失敗しました。", "Flutterのテスト、終了コード 12"},
 		"failure-invalid-code": {"ネイティブテストが不合格です（終了コード 3secret）: 任意の診断", ""},
 	}
-	scenarios := []string{"passed", "head-mismatch", "base-mismatch", "tree-mismatch", "multiple-mismatch", "failed", "unrunnable", "interrupted", "unknown", "expired", "missing-result", "unpublished", "policy-change", "lease-lost", "ambiguous-submit", "already-created"}
+	scenarios := []string{"passed", "head-mismatch", "base-mismatch", "tree-mismatch", "multiple-mismatch", "failed", "unrunnable", "unrunnable-diagnostic", "interrupted", "unknown", "expired", "missing-result", "unpublished", "policy-change", "lease-lost", "ambiguous-submit", "already-created"}
 	for name := range failureCases {
 		scenarios = append(scenarios, name)
 	}
@@ -104,6 +105,10 @@ func TestNativeGateRequiresPublishedExactPassingResult(t *testing.T) {
 				result.Head, result.Base, result.Tree = base, head, head
 			case "failed", "unrunnable", "interrupted", "unknown":
 				result.Status = scenario
+			}
+			if scenario == "unrunnable-diagnostic" {
+				result.Status = "unrunnable"
+				result.Message = "SDK検査: https:" + "//user:" + "pass" + "@extra:" + "word" + "@example.invalid /Users/alice/sdk " + "idk_" + strings.Repeat("a", 24)
 			}
 			if failure, ok := failureCases[scenario]; ok {
 				result.Status = "failed"
@@ -213,8 +218,19 @@ func TestNativeGateRequiresPublishedExactPassingResult(t *testing.T) {
 			}
 			if reason, ok := wantReasons[scenario]; ok {
 				want := "Appleネイティブ検証を確認できないためマージを保留します: " + reason
-				if err == nil || err.Error() != want {
+				if err == nil || !strings.HasPrefix(err.Error(), want) {
 					t.Fatalf("hold reason = %v, want %q", err, want)
+				}
+			}
+			if scenario == "failure-redacted" || scenario == "unrunnable-diagnostic" {
+				text := err.Error()
+				for _, secret := range []string{"user:" + "pass", "extra:" + "word", "idk_" + strings.Repeat("a", 24), "/Users/alice"} {
+					if strings.Contains(text, secret) {
+						t.Errorf("secret exposed: %s", secret)
+					}
+				}
+				if !strings.Contains(text, "https://[REDACTED]@example.invalid") || !strings.Contains(text, "~/") || len([]rune(text)) > 600 {
+					t.Errorf("bad diagnostic: %s", text)
 				}
 			}
 			if created > 1 {

@@ -21,6 +21,25 @@ var noDiffFileLine = regexp.MustCompile(`([^\s:]+):([1-9][0-9]*)`)
 var noDiffTestName = regexp.MustCompile(`\bTest[A-Za-z0-9_]+\b`)
 
 func (e *Executor) noDiffProblems(ctx context.Context, d Descriptor, r *journal.Record, raw json.RawMessage, body string) []string {
+	var result map[string]json.RawMessage
+	if json.Unmarshal(raw, &result) == nil && hasJSON(result["independentReviews"]) {
+		var reviews []json.RawMessage
+		if json.Unmarshal(result["independentReviews"], &reviews) != nil || len(reviews) != 2 {
+			return []string{"2件の独立レビューの根拠を確認できません"}
+		}
+		var problems []string
+		for i, item := range reviews {
+			_, normalized := normalizeReview(item)
+			for _, problem := range e.noDiffReviewProblems(ctx, d, r, normalized, body) {
+				problems = append(problems, fmt.Sprintf("レビュー%d: %s", i+1, problem))
+			}
+		}
+		return problems
+	}
+	return e.noDiffReviewProblems(ctx, d, r, raw, body)
+}
+
+func (e *Executor) noDiffReviewProblems(ctx context.Context, d Descriptor, r *journal.Record, raw json.RawMessage, body string) []string {
 	var review Review
 	if json.Unmarshal(raw, &review) != nil || !review.Approved() {
 		return []string{"受入条件を確認したレビューがありません"}

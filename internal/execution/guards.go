@@ -199,7 +199,7 @@ func (e *Executor) validatePending(ctx context.Context, w *gitwork.Workspace) er
 		return err
 	}
 	for _, name := range paths {
-		file, err := os.Open(filepath.Join(w.Tree, name))
+		file, err := w.OpenChangedFile(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

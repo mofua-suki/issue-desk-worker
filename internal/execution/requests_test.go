@@ -1,11 +1,14 @@
 package execution
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"issue-desk-worker/internal/gitea"
 	"issue-desk-worker/internal/intake"
 	"net/http"
@@ -253,6 +256,218 @@ func TestManualRequestTestsExactHeadAndStoresBeforeMerge(t *testing.T) {
 	}
 }
 
+func TestManualMergeClaimedCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage, want string
+		unassigned        bool
+	}{
+		{name: "claimed", stage: "claimed", want: "cancelled"},
+		{name: "posted", stage: "posted", want: "merged"},
+		{name: "saved result", stage: "result", want: "failed"},
+		{name: "missing progress"},
+		{name: "different payload", stage: "claimed"},
+		{name: "reassigned", stage: "claimed", want: "cancelled", unassigned: true},
+		{name: "reassigned posted", stage: "posted", want: "merged", unassigned: true},
+		{name: "posted without saved base", stage: "posted", unassigned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const repo = "owner/project"
+			const head = "1111111111111111111111111111111111111111"
+			request := monitorRequest{ID: "147-aabbccdd", Kind: "merge_manual", Repo: repo, Payload: encode(mergeRequestPayload{Number: 1, Head: head})}
+			path := "/api/v1/requests/" + request.ID
+			claimedBy, cancelledAt := "fixture", "2026-12-05T00:00:00Z"
+			merged, failPull, failDelivery := false, false, tc.stage == "result"
+			observedHead, mergeCommit := head, head
+			var posts []json.RawMessage
+			var pulls, merges, lookups int
+			serve := func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && (r.URL.Path == "/api/v1/requests/next" || r.URL.Path == path):
+					if r.URL.Path == path {
+						lookups++
+						if !tc.unassigned {
+							t.Error("担当内の依頼をIDで照会しました")
+						}
+					} else if tc.unassigned || r.URL.Query().Get("repo") != repo {
+						t.Errorf("担当外のnextを呼びました: %s", r.URL)
+					} else if r.URL.Query().Get("kind") != "merge_manual" {
+						fmt.Fprint(w, `{"request":null}`)
+						return
+					}
+					current := receivedRequest{monitorRequest: request, CancelRequestedAt: cancelledAt, ClaimedBy: claimedBy}
+					if tc.name == "different payload" {
+						current.Payload = encode(mergeRequestPayload{Number: 2, Head: head})
+					}
+					fmt.Fprint(w, string(encode(map[string]any{"request": current, "resumed": true})))
+				case r.Method == "GET" && r.URL.Path == "/api/v1/repos/"+repo+"/pulls/1":
+					pulls++
+					if failPull {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					pull := gitea.Pull{Number: 1, Merged: merged, State: "open", Mergeable: true}
+					pull.Head.Ref, pull.Head.SHA, pull.Head.Repo.FullName = "chat/direct", observedHead, repo
+					pull.Base.Ref, pull.Base.Repo.FullName = "main", repo
+					if merged {
+						pull.State, pull.MergeCommitSHA = "closed", mergeCommit
+					}
+					fmt.Fprint(w, string(encode(pull)))
+				case r.Method == "POST" && r.URL.Path == path+"/result":
+					var body struct {
+						Result json.RawMessage `json:"result"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					posts = append(posts, body.Result)
+					if failDelivery {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == "POST" && r.URL.Path == "/api/v1/repos/"+repo+"/pulls/1/merge":
+					merges++
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("予期しない要求: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}
+			transport := turnTransport(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				serve(w, r)
+				return w.Result(), nil
+			})
+			oldTransport := http.DefaultTransport
+			http.DefaultTransport = transport
+			t.Cleanup(func() { http.DefaultTransport = oldTransport })
+			api, err := intake.New(configBootstrap("https://intake.example"), "idk_"+strings.Repeat("a", 43), transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, err := gitea.New("https://gitea.example", "fixture-token")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &Executor{API: api, Gitea: g}
+			e.Config.RuntimeDir, e.Config.Host = t.TempDir(), "fixture"
+			e.Config.Repositories = []Repository{{Name: repo}}
+			if !tc.unassigned {
+				e.Config.Assignments.Implementers = map[string][]string{repo: {"fixture"}}
+			}
+			progress := &requestProgress{Request: request, Stage: tc.stage, Branch: "chat/direct", Base: "main", Head: head}
+			if tc.name == "posted without saved base" {
+				progress.Base, merged = "", true
+			}
+			if tc.stage == "result" {
+				progress.Result = json.RawMessage(`{"status":"failed","message":"保存済みの実結果","attempt":2}`)
+			}
+			if tc.stage != "" {
+				if err := e.saveRequest(progress); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(wantError bool) {
+				t.Helper()
+				e.busyRequestsNext = time.Time{}
+				if err := e.ProcessBusyRequestsFor(context.Background(), []string{repo}); (err != nil) != wantError {
+					t.Fatalf("取消の処理: err=%v wantError=%t", err, wantError)
+				}
+			}
+			checkPending := func() {
+				t.Helper()
+				saved, err := e.requests().Saved(request.ID)
+				if len(posts) != 0 || err != nil || saved.Stage != tc.stage || len(saved.Result) != 0 || saved.FailureCount != 0 {
+					t.Fatalf("保留中の記録=%+v err=%v posts=%s", saved, err, posts)
+				}
+			}
+			switch tc.name {
+			case "claimed":
+				claimedBy = "another-worker"
+				run(false)
+				checkPending()
+				claimedBy = "fixture"
+			case "posted", "reassigned posted":
+				run(false)
+				checkPending()
+				failPull = true
+				run(true)
+				checkPending()
+				failPull, merged, mergeCommit = false, true, ""
+				run(false)
+				checkPending()
+				mergeCommit, observedHead = head, strings.Repeat("2", 40)
+				run(false)
+				checkPending()
+				observedHead = head
+			case "saved result":
+				run(true)
+				failDelivery = false
+			case "missing progress":
+				run(false)
+			case "reassigned":
+				claimedBy = "another-worker"
+				run(false)
+				checkPending()
+				claimedBy, cancelledAt = "fixture", ""
+				run(false)
+				checkPending()
+				cancelledAt = "2026-12-05T00:00:00Z"
+			}
+			run(tc.name == "different payload" || tc.name == "posted without saved base")
+			if merges != 0 {
+				t.Fatalf("取消後にマージを%d件送りました", merges)
+			}
+			saved, err := e.requests().Saved(request.ID)
+			if tc.stage == "" {
+				if !errors.Is(err, os.ErrNotExist) || len(posts) != 0 || pulls != 0 {
+					t.Fatalf("未記録の依頼を結果にしました: saved=%+v err=%v posts=%s pulls=%d", saved, err, posts, pulls)
+				}
+				return
+			}
+			if tc.want == "" {
+				checkPending()
+				if pulls != 0 {
+					t.Fatalf("照合情報が揃わない依頼でPRを%d件取得しました", pulls)
+				}
+				return
+			}
+			wantPosts, wantPulls := 1, 0
+			if tc.stage == "result" {
+				wantPosts = 2
+			}
+			if tc.stage == "posted" {
+				wantPulls = 5
+			}
+			wantLookups := 0
+			if tc.unassigned {
+				wantLookups = 3
+				if tc.stage == "posted" {
+					wantLookups = wantPulls
+				}
+			}
+			if err != nil || saved.Stage != "result" || len(posts) != wantPosts || pulls != wantPulls || lookups != wantLookups {
+				t.Fatalf("saved=%+v err=%v posts=%s pulls=%d lookups=%d", saved, err, posts, pulls, lookups)
+			}
+			var result struct {
+				Status      string `json:"status"`
+				MergeCommit string `json:"mergeCommit"`
+			}
+			if err := json.Unmarshal(saved.Result, &result); err != nil || result.Status != tc.want || (tc.stage == "posted" && result.MergeCommit != head) {
+				t.Fatalf("結果=%s err=%v", saved.Result, err)
+			}
+			if tc.stage == "result" && !bytes.Equal(saved.Result, progress.Result) {
+				t.Fatalf("保存済み結果が変わりました: %s", saved.Result)
+			}
+			for _, post := range posts {
+				if !bytes.Equal(post, saved.Result) {
+					t.Fatalf("保存済み結果=%s 送信結果=%s", saved.Result, post)
+				}
+			}
+		})
+	}
+}
+
 func TestRowDeletionNeverReachesAutomaticMerge(t *testing.T) {
 	f := newPipeline(t, "sql-delete")
 	result, err := f.Executor.Execute(context.Background(), f.Job, func(context.Context) error { return nil })
@@ -407,5 +622,376 @@ func TestRequestedPatchRefusesBadHashAndBase(t *testing.T) {
 		if !strings.Contains(fmt.Sprint(err, result["message"]), tc.want) || f.CreatePosts != 0 {
 			t.Fatalf("%s: 断っていません: %v %v", tc.want, result, err)
 		}
+	}
+}
+
+func newMergeRecoveryExecutor(t *testing.T, transport turnTransport) *Executor {
+	t.Helper()
+	api, err := intake.New(configBootstrap("https://intake.example"), "idk_"+strings.Repeat("a", 43), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{API: api}
+	e.Config.RuntimeDir, e.Config.Host = t.TempDir(), "fixture"
+	return e
+}
+
+func TestUnassignedMergeResultRecoveryAcrossCycles(t *testing.T) {
+	const id = "148-aabbccdd"
+	const route = "/api/v1/requests/" + id
+	const cancelAt = "2026-12-05T00:00:00Z"
+	request := monitorRequest{ID: id, Kind: "merge_manual", Repo: "owner/project", Payload: json.RawMessage(`{"number":1,"head":"1111111111111111111111111111111111111111"}`)}
+	result := json.RawMessage(`{"status":"failed","message":"saved exact result","attempt":2}`)
+	for _, mode := range []string{"accepted", "unconfirmed", "lost response accepted", "lost response unconfirmed", "post confirmation write failure", "done confirmation write failure"} {
+		t.Run(mode, func(t *testing.T) {
+			gets, posts := 0, 0
+			done := mode == "accepted" || mode == "done confirmation write failure"
+			e := newMergeRecoveryExecutor(t, func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				switch r.Method + " " + r.URL.Path {
+				case "GET " + route:
+					gets++
+					current := receivedRequest{monitorRequest: request, Status: "claimed", ClaimedBy: "fixture", CancelRequestedAt: cancelAt}
+					if done {
+						current.Status = "done"
+						current.Result = json.RawMessage(`{"attempt":2.0, "message":"saved exact \u0072esult", "status":"failed"}`)
+						current.ClaimedBy, current.CancelRequestedAt = "", ""
+					}
+					json.NewEncoder(w).Encode(map[string]any{"request": current})
+				case "POST " + route + "/result":
+					posts++
+					var body struct{ Result json.RawMessage }
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !bytes.Equal(body.Result, result) {
+						t.Errorf("saved result changed: %s, err=%v", body.Result, err)
+					}
+					if posts == 1 && strings.HasPrefix(mode, "lost response") {
+						done = mode == "lost response accepted"
+						return nil, io.ErrUnexpectedEOF
+					}
+					done = true
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+				return w.Result(), nil
+			})
+			saved := &requestProgress{Request: request, Stage: "result", Result: result}
+			if err := e.saveRequest(saved); err != nil {
+				t.Fatal(err)
+			}
+			confirmation := e.mergeConfirmationFile(saved)
+			if strings.HasSuffix(mode, "confirmation write failure") {
+				if err := os.Mkdir(confirmation, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			firstFails := strings.HasPrefix(mode, "lost response") || strings.HasSuffix(mode, "confirmation write failure")
+			if err := e.RecoverUnassignedMergeCancellations(context.Background()); (err != nil) != firstFails || (err != nil && !strings.Contains(err.Error(), id)) {
+				t.Fatalf("first maintenance: %v", err)
+			}
+			if strings.HasSuffix(mode, "confirmation write failure") {
+				if err := os.Remove(confirmation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantGets, wantPosts := 1, 1
+			if firstFails {
+				wantGets = 2
+			}
+			switch mode {
+			case "accepted", "done confirmation write failure":
+				wantPosts = 0
+			case "lost response unconfirmed":
+				wantPosts = 2
+			}
+			// Recreate the executor to check that only a durable confirmation
+			// suppresses the next GET, including after worker restart.
+			for range 2 {
+				cycle := &Executor{Config: e.Config, API: e.API}
+				if err := cycle.RecoverUnassignedMergeCancellations(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if gets != wantGets || posts != wantPosts {
+				t.Fatalf("GET=%d want %d, POST=%d want %d", gets, wantGets, posts, wantPosts)
+			}
+			p, err := e.requests().Saved(id)
+			if err != nil || p.Stage != "result" || !bytes.Equal(p.Result, result) {
+				t.Fatalf("saved history changed: %+v, err=%v", p, err)
+			}
+		})
+	}
+}
+
+func TestDoneMergeRecoveryConfirmsOnlyValidMatchingResults(t *testing.T) {
+	const id = "149-aabbccdd"
+	const repo = "owner/project"
+	const head = "1111111111111111111111111111111111111111"
+	const sentHead = "2222222222222222222222222222222222222222"
+	const merged = `{"status":"merged","mergeCommit":"` + sentHead + `"}`
+	const cancelled = `{"status":"cancelled","message":"cancelled before posting"}`
+	const failed = `{"status":"failed","message":"saved result","attempt":9007199254740992}`
+	request := monitorRequest{ID: id, Kind: "merge_manual", Repo: repo, Payload: json.RawMessage(`{"number":1,"head":"` + head + `"}`)}
+	for _, tc := range []struct {
+		name, stage, local, remote, owner string
+		pullFault                         string
+		changePayload, assigned, wantPull bool
+		wantError, wantConfirmation       bool
+	}{
+		{name: "different result", stage: "result", local: failed, remote: cancelled, wantError: true},
+		{name: "different number beyond float precision", stage: "result", local: failed, remote: `{"status":"failed","message":"saved result","attempt":9007199254740993}`, wantError: true},
+		{name: "omitted result", stage: "result", local: failed, wantError: true},
+		{name: "null result", stage: "result", local: failed, remote: "null", wantError: true},
+		{name: "non-object result", stage: "result", local: failed, remote: "[]", wantError: true},
+		{name: "empty result object", stage: "result", local: failed, remote: "{}", wantError: true},
+		{name: "nonterminal result", stage: "claimed", remote: `{"status":"running","message":"in progress"}`, wantError: true},
+		{name: "invalid merge commit", stage: "posted", remote: `{"status":"merged","mergeCommit":"bad"}`, wantError: true},
+		{name: "missing message", stage: "claimed", remote: `{"status":"cancelled"}`, wantError: true},
+		{name: "claimed with accepted result", stage: "claimed", remote: cancelled, wantConfirmation: true},
+		{name: "claimed with merged result", stage: "claimed", remote: merged, wantError: true},
+		{name: "posted with matching PR result", stage: "posted", remote: merged, owner: "fixture", assigned: true, wantPull: true, wantConfirmation: true},
+		{name: "posted with different merge commit", stage: "posted", remote: `{"status":"merged","mergeCommit":"` + head + `"}`, wantPull: true, wantError: true},
+		{name: "posted with different PR head", stage: "posted", remote: merged, assigned: true, pullFault: "head", wantPull: true, wantError: true},
+		{name: "posted with unreadable PR", stage: "posted", remote: merged, pullFault: "unreadable", wantPull: true, wantError: true},
+		{name: "saved matching merge result", stage: "result", local: merged, remote: merged, wantConfirmation: true},
+		{name: "foreign owner", stage: "claimed", remote: cancelled, owner: "other-worker"},
+		{name: "different payload", stage: "claimed", remote: cancelled, changePayload: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := receivedRequest{monitorRequest: request, Status: "done", ClaimedBy: tc.owner, Result: json.RawMessage(tc.remote)}
+			if tc.changePayload {
+				current.Payload = json.RawMessage(`{"number":2,"head":"` + head + `"}`)
+			}
+			gets, pulls, nextKinds := 0, 0, 0
+			transport := turnTransport(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				switch {
+				case r.Method == "GET" && !tc.assigned && r.URL.Path == "/api/v1/requests/"+id:
+					gets++
+					json.NewEncoder(w).Encode(map[string]any{"request": current})
+				case r.Method == "GET" && tc.assigned && r.URL.Path == "/api/v1/requests/next" && r.URL.Query().Get("repo") == repo:
+					switch r.URL.Query().Get("kind") {
+					case "merge_manual":
+						gets++
+						json.NewEncoder(w).Encode(map[string]any{"request": current})
+					case "pr_create":
+						nextKinds++
+						fmt.Fprint(w, `{"request":null}`)
+					default:
+						t.Errorf("unexpected request kind: %s", r.URL)
+						http.NotFound(w, r)
+					}
+				case r.Method == "GET" && r.URL.Path == "/api/v1/repos/"+repo+"/pulls/1":
+					pulls++
+					if tc.pullFault == "unreadable" {
+						w.WriteHeader(http.StatusForbidden)
+						break
+					}
+					pull := gitea.Pull{Number: 1, Merged: true, State: "closed", MergeCommitSHA: sentHead}
+					pull.Head.Ref, pull.Head.SHA, pull.Head.Repo.FullName = "chat/direct", sentHead, repo
+					pull.Base.Ref, pull.Base.Repo.FullName = "main", repo
+					if tc.pullFault == "head" {
+						pull.Head.SHA = head
+					}
+					json.NewEncoder(w).Encode(pull)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+				return w.Result(), nil
+			})
+			oldTransport := http.DefaultTransport
+			http.DefaultTransport = transport
+			t.Cleanup(func() { http.DefaultTransport = oldTransport })
+			e := newMergeRecoveryExecutor(t, transport)
+			var err error
+			e.Gitea, err = gitea.New("https://gitea.example", "fixture-token")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.assigned {
+				current.CancelRequestedAt = "2026-12-05T00:00:00Z"
+				e.Config.Repositories = []Repository{{Name: repo}}
+				e.Config.Assignments.Implementers = map[string][]string{repo: {"fixture"}}
+			}
+			saved := &requestProgress{Request: request, Stage: tc.stage, Result: json.RawMessage(tc.local)}
+			if tc.stage == "posted" {
+				saved.Head, saved.Base, saved.Branch = sentHead, "main", "chat/direct"
+			}
+			if err := e.saveRequest(saved); err != nil {
+				t.Fatal(err)
+			}
+			path := e.requests().File(id)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				cycle := &Executor{Config: e.Config, API: e.API, Gitea: e.Gitea}
+				var err error
+				if tc.assigned {
+					err = cycle.ProcessBusyRequestsFor(context.Background(), []string{repo})
+				} else {
+					err = cycle.RecoverUnassignedMergeCancellations(context.Background())
+				}
+				if (err != nil) != tc.wantError || (err != nil && !strings.Contains(err.Error(), id)) {
+					t.Fatalf("recovery error=%v, want error=%t with ID %s", err, tc.wantError, id)
+				}
+			}
+			wantGets := 2
+			if tc.wantConfirmation && !tc.assigned {
+				wantGets = 1
+			}
+			if gets != wantGets {
+				t.Errorf("GET=%d, want %d", gets, wantGets)
+			}
+			wantPulls := 0
+			if tc.wantPull {
+				wantPulls = 2
+				if tc.wantConfirmation {
+					wantPulls = 1
+				}
+			}
+			if pulls != wantPulls {
+				t.Errorf("PR GET=%d, want %d", pulls, wantPulls)
+			}
+			if tc.assigned && nextKinds != 2 {
+				t.Errorf("pr_create GET=%d, want 2", nextKinds)
+			}
+			_, err = os.Stat(e.mergeConfirmationFile(saved))
+			if tc.wantConfirmation && err != nil || !tc.wantConfirmation && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("confirmation file: err=%v, want confirmation=%t", err, tc.wantConfirmation)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("saved progress changed: before=%s after=%s, err=%v", before, after, err)
+			}
+		})
+	}
+}
+
+func TestUnassignedMergeRecoveryChecksEachSavedRequest(t *testing.T) {
+	const repo = "owner/old"
+	requestFor := func(id string) monitorRequest {
+		return monitorRequest{ID: id, Kind: "merge_manual", Repo: repo, Payload: json.RawMessage(`{"number":1,"head":"1111111111111111111111111111111111111111"}`)}
+	}
+	cases := []struct {
+		id, fault  string
+		get, error bool
+	}{
+		{"201-aabbccdd", "broken JSON", false, true},
+		{"202-aabbccdd", "unreadable", false, true},
+		{"203-aabbccdd", "saved ID mismatch", false, true},
+		{"204-aabbccdd", "different ID", true, true},
+		{"205-aabbccdd", "different repo", true, true},
+		{"206-aabbccdd", "different payload", true, true},
+		{"207-aabbccdd", "different kind", true, true},
+		{"208-aabbccdd", "not found", true, false},
+		{"209-aabbccdd", "temporary error", true, true},
+		{"210-aabbccdd", "different host", true, false},
+		{"211-aabbccdd", "no cancellation", true, false},
+		{"212-aabbccdd", "assigned", false, false},
+		{"213-aabbccdd", "different saved kind", false, false},
+		{"214-aabbccdd", "disappeared", false, false},
+		{"215-aabbccdd", "valid", true, false},
+		{"216-aabbccdd", "existing result", true, false},
+		{"217-aabbccdd", "queued", true, false},
+	}
+	var posts []string
+	var disappearingFile string
+	gets := map[string]int{}
+	faults := map[string]string{}
+	e := newMergeRecoveryExecutor(t, func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		path := strings.TrimPrefix(r.URL.Path, "/api/v1/requests/")
+		id, isResult := strings.CutSuffix(path, "/result")
+		fault, known := faults[id]
+		switch {
+		case !known:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		case r.Method == "POST" && isResult:
+			posts = append(posts, id)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == "GET" && !isResult:
+			gets[id]++
+			current := receivedRequest{monitorRequest: requestFor(id), ClaimedBy: "fixture", Status: "claimed", CancelRequestedAt: "2026-12-05T00:00:00Z"}
+			switch fault {
+			case "different ID":
+				current.ID = "999-aabbccdd"
+			case "different repo":
+				current.Repo = "other/repo"
+			case "different payload":
+				current.Payload = json.RawMessage(`{"number":2,"head":"1111111111111111111111111111111111111111"}`)
+			case "different kind":
+				current.Kind = "pr_create"
+			case "not found":
+				// The scan has already listed the file, but has yet to read it.
+				if err := os.Remove(disappearingFile); err != nil {
+					t.Error(err)
+				}
+				w.WriteHeader(http.StatusNotFound)
+				return w.Result(), nil
+			case "temporary error":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return w.Result(), nil
+			case "different host":
+				current.ClaimedBy = "other-worker"
+			case "no cancellation":
+				current.CancelRequestedAt = ""
+			case "existing result":
+				current.Result = json.RawMessage(`{"status":"cancelled"}`)
+			case "queued":
+				current.Status = "queued"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"request": current})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+		return w.Result(), nil
+	})
+	e.Config.Repositories = []Repository{{Name: "owner/assigned"}}
+	e.Config.Assignments.Implementers = map[string][]string{"owner/assigned": {"fixture"}}
+	store := e.requests()
+	for _, tc := range cases {
+		faults[tc.id] = tc.fault
+		init := &requestProgress{Request: requestFor(tc.id), Stage: "claimed"}
+		switch tc.fault {
+		case "assigned":
+			init.Request.Repo = "Owner/Assigned"
+		case "different saved kind":
+			init.Request.Kind = "pr_create"
+		}
+		if err := store.Save(init); err != nil {
+			t.Fatal(err)
+		}
+		switch tc.fault {
+		case "broken JSON":
+			if err := os.WriteFile(store.File(tc.id), []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		case "unreadable":
+			if err := os.Chmod(store.File(tc.id), 0); err != nil {
+				t.Fatal(err)
+			}
+		case "saved ID mismatch":
+			init.Request.ID = "999-aabbccdd"
+			if err := os.WriteFile(store.File(tc.id), encode(init), 0600); err != nil {
+				t.Fatal(err)
+			}
+		case "disappeared":
+			disappearingFile = store.File(tc.id)
+		}
+	}
+	err := e.RecoverUnassignedMergeCancellations(context.Background())
+	for _, tc := range cases {
+		if (gets[tc.id] == 1) != tc.get || gets[tc.id] > 1 || strings.Contains(fmt.Sprint(err), tc.id) != tc.error {
+			t.Errorf("%s: GET=%d, errors=%v", tc.fault, gets[tc.id], err)
+		}
+	}
+	if !slices.Equal(posts, []string{"215-aabbccdd"}) {
+		t.Fatalf("results went to %v", posts)
 	}
 }

@@ -122,5 +122,9 @@ func (e *Executor) Capabilities() map[string]any {
 			}
 		}
 	}
-	return map[string]any{"executionPlanVersion": 1, "environment": e.executionCapabilities(), "platform": "linux", "providers": names, "repositories": repos, "workerTokenKind": "worker"}
+	capabilities := map[string]any{"executionPlanVersion": 1, "executionBeforeWorkVersion": 1, "environment": e.executionCapabilities(), "platform": "linux", "providers": names, "repositories": repos, "workerTokenKind": "worker"}
+	if e.Config.Review.PairEnabled {
+		capabilities["providerDisableVersion"] = 2
+	}
+	return capabilities
 }

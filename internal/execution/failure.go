@@ -49,8 +49,17 @@ func (e *ExecutionError) ExecutionStage() string { return e.Stage }
 
 // SafeExecutionReason permits fixed messages and diagnostics sanitized by the executor.
 func (e *ExecutionError) SafeExecutionReason() string {
+	// The stage and the redacted, bounded fsck tail come from gitwork; neither holds a URL or credential.
+	var mirror *gitwork.MirrorFailure
+	detail := ""
+	if errors.As(e.Err, &mirror) {
+		detail = redactKnown(mirror.Detail())
+	}
 	if errors.Is(e.Err, gitwork.ErrMirrorCorrupt) {
-		return "制御用リポジトリが破損し、ローカルの作業を復元できません"
+		return gitwork.ErrMirrorCorrupt.Error() + detail
+	}
+	if errors.Is(e.Err, gitwork.ErrMirrorUnidentified) {
+		return gitwork.ErrMirrorUnidentified.Error() + detail
 	}
 	if e.safeReason != "" {
 		return e.safeReason

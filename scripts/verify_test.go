@@ -25,6 +25,8 @@ func TestVerifyTestFlagsKeepExecutionShards(t *testing.T) {
 printf '%s\n' "$*" >> '` + log + `'
 case "$1 $2" in
 "env GOCACHE"|"env GOMODCACHE") echo '` + dir + `/cache';;
+"run ./cmd/check-test-quality") exit "${TEST_QUALITY_STATUS:-0}";;
+"run ./cmd/check-ai-usage-boundary") exit "${USAGE_CHECK_STATUS:-0}";;
 "list ./...")
   [ -z "${EMPTY_PACKAGE_LIST:-}" ] || exit 0
   printf '%s\n' issue-desk-worker/internal/execution issue-desk-worker/internal/other
@@ -68,14 +70,23 @@ exit 0
 		}
 		return string(out), err
 	}
-	testCalls := func(t *testing.T) []string {
+	readCalls := func(t *testing.T) string {
 		t.Helper()
 		data, err := os.ReadFile(log)
 		if err != nil {
 			t.Fatal(err)
 		}
+		return string(data)
+	}
+	const throughTestQuality = `env GOCACHE
+env GOMODCACHE
+gofmt -l ./main.go
+run ./cmd/check-test-quality
+`
+	testCalls := func(t *testing.T) []string {
+		t.Helper()
 		var calls []string
-		for _, line := range strings.Split(string(data), "\n") {
+		for _, line := range strings.Split(readCalls(t), "\n") {
 			if strings.HasPrefix(line, "test ") && !strings.Contains(line, "-list") {
 				calls = append(calls, line)
 			}
@@ -104,6 +115,25 @@ exit 0
 	if _, err := run(t, []string{"FAIL_SHARD=1"}); err == nil {
 		t.Fatal("a failing shard must fail verify.sh")
 	}
+	t.Run("test quality failure stops verification", func(t *testing.T) {
+		_, err := run(t, []string{"TEST_QUALITY_STATUS=19"})
+		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 19 {
+			t.Fatalf("verify.sh did not propagate the test quality check failure: %v", err)
+		}
+		if calls := readCalls(t); calls != throughTestQuality {
+			t.Fatalf("Go and gofmt calls = %q, want %q", calls, throughTestQuality)
+		}
+	})
+	t.Run("usage boundary failure stops verification", func(t *testing.T) {
+		_, err := run(t, []string{"USAGE_CHECK_STATUS=17"})
+		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 17 {
+			t.Fatalf("verify.sh did not propagate the usage check failure: %v", err)
+		}
+		if calls := testCalls(t); len(calls) != 0 {
+			t.Fatalf("tests ran after the usage check failed: %q", calls)
+		}
+	})
+
 	for _, tc := range []struct {
 		name string
 		env  string
@@ -162,20 +192,14 @@ exit 0
 		if _, err := run(t, []string{"VERIFY_EXECUTION_SHARDS=abc"}, "-run", "TestA"); err != nil {
 			t.Fatal(err)
 		}
-		data, err := os.ReadFile(log)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := `env GOCACHE
-env GOMODCACHE
-gofmt -l ./main.go
+		want := throughTestQuality + `run ./cmd/check-ai-usage-boundary
 run golang.org/x/tools/cmd/deadcode@v0.52.0 -test ./...
 run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 vet ./...
 test -timeout=12m -race -run TestA ./...
 `
-		if string(data) != want {
-			t.Fatalf("Go and gofmt calls = %q, want %q", data, want)
+		if calls := readCalls(t); calls != want {
+			t.Fatalf("Go and gofmt calls = %q, want %q", calls, want)
 		}
 	})
 }
@@ -229,22 +253,203 @@ func TestVerifyGofmtSkipsWorkTreeTmp(t *testing.T) {
 	}
 }
 
+// TestCheckDocs は一時ツリーの合成フィクスチャで scripts/check-docs.sh の上限検査と相対リンク検査を確認する。
+func TestCheckDocs(t *testing.T) {
+	run := func(t *testing.T, root string) (string, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", filepath.Join(root, "scripts", "check-docs.sh"))
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "GIT_CEILING_DIRECTORIES="+filepath.Dir(root))
+		cmd.WaitDelay = time.Second
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Fatalf("check-docs.sh did not finish within 5 seconds: %s", out)
+		}
+		return string(out), err
+	}
+	writeFile := func(t *testing.T, root, rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("within limits and valid links", func(t *testing.T) {
+		root := verifyRoot(t)
+		writeFile(t, root, "AGENTS.md", "# Agents\n[readme](README.md#sec)\n[guide](docs/guide.md)\n")
+		writeFile(t, root, "README.md", "# Readme\n[ext](https://example.com) [abs](/etc/hosts) [anchor](#top) [guide](docs/guide.md#part) [reference][guide] [titled][title]\n[guide]: docs/guide.md\n[title]: <docs/guide.md> \"Guide\"\n")
+		writeFile(t, root, "docs/guide.md", "# Guide\n[back](../README.md)\n```\n[ignored](missing-in-code.md)\n```\n`[inline](missing-inline.md)`\n[text `[ignored](missing-nested.md)`](../README.md)\n")
+		writeFile(t, root, ".tmp/draft.md", "[ignored](missing-in-tmp.md)\n")
+		if out, err := run(t, root); err != nil {
+			t.Fatalf("check-docs.sh failed for valid fixture: %v, output %q", err, out)
+		}
+	})
+
+	t.Run("footnote is not a reference definition", func(t *testing.T) {
+		root := verifyRoot(t)
+		writeFile(t, root, "README.md", "本文[^1]\n[^1]: See guide\n")
+		if out, err := run(t, root); err != nil {
+			t.Fatalf("expected footnote to pass: %v, output %q", err, out)
+		}
+	})
+
+	t.Run("AGENTS.md exceeds limit", func(t *testing.T) {
+		root := verifyRoot(t)
+		writeFile(t, root, "AGENTS.md", strings.Repeat("a", 5121))
+		writeFile(t, root, "README.md", "# ok\n")
+		out, err := run(t, root)
+		if err == nil {
+			t.Fatalf("expected non-zero exit for oversized AGENTS.md, output %q", out)
+		}
+		if !strings.Contains(out, "AGENTS.md") {
+			t.Fatalf("expected AGENTS.md violation in output, got %q", out)
+		}
+	})
+
+	t.Run("README.md exceeds limit", func(t *testing.T) {
+		root := verifyRoot(t)
+		writeFile(t, root, "AGENTS.md", "# ok\n")
+		writeFile(t, root, "README.md", strings.Repeat("r", 14337))
+		out, err := run(t, root)
+		if err == nil {
+			t.Fatalf("expected non-zero exit for oversized README.md, output %q", out)
+		}
+		if !strings.Contains(out, "README.md") {
+			t.Fatalf("expected README.md violation in output, got %q", out)
+		}
+	})
+
+	t.Run("total size exceeds limit", func(t *testing.T) {
+		root := verifyRoot(t)
+		writeFile(t, root, "AGENTS.md", strings.Repeat("a", 5120))
+		writeFile(t, root, "README.md", strings.Repeat("r", 14337))
+		out, err := run(t, root)
+		if err == nil {
+			t.Fatalf("expected non-zero exit for oversized total, output %q", out)
+		}
+		if !strings.Contains(out, "合計") {
+			t.Fatalf("expected total size violation in output, got %q", out)
+		}
+	})
+
+	t.Run("broken relative link", func(t *testing.T) {
+		root := verifyRoot(t)
+		writeFile(t, root, "AGENTS.md", "# ok\n")
+		writeFile(t, root, "README.md", "# Readme\n[broken](docs/missing.md#sec)\n")
+		out, err := run(t, root)
+		if err == nil {
+			t.Fatalf("expected non-zero exit for broken link, output %q", out)
+		}
+		if !strings.Contains(out, "docs/missing.md") {
+			t.Fatalf("expected broken link path in output, got %q", out)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, content, missing string
+	}{
+		{"reference link", "[案内][guide]\n[guide]: docs/missing.md\n", "docs/missing.md"},
+		{"link in footnote", "本文[^1]\n[^1]: See [guide](missing.md)\n", "missing.md"},
+		{"inline code reference label", "[`cmd`]\n[`cmd`]: missing.md\n", "missing.md"},
+		{"inline code at start of line", "```inline```\n[x](missing.md)\n", "missing.md"},
+		{"inline code and link on same line", "```inline``` [x](missing.md)\n", "missing.md"},
+		{"first reference definition wins", "[x][a]\n[a]: missing.md\n[a]: ok.md\n", "missing.md"},
+		{"reference destination on next line", "[x][a]\n[a]:\n  missing.md\n", "missing.md"},
+		{"reference destination without indentation", "[x][a]\n[a]:\nmissing.md\n", "missing.md"},
+		{"reference destination with brackets", "[x][a]\n[a]: docs/[id].md\n", "docs/[id].md"},
+		{"reference title with escaped quotes", "[x][a]\n[a]: missing.md \"say \\\"hi\\\"\"\n", "missing.md"},
+		{"pending definition before fence", "[a]:\n  ```\ncode\n  ```\n[x](missing.md)\n", "missing.md"},
+		{"invalid definition is body", "[注意]: [x](missing.md) を参照\n", "missing.md"},
+		{"different fence marker", "```\n~~~\n```\n[x](missing.md)\n", "missing.md"},
+		{"shorter fence marker", "````\n```\n````\n[x](missing.md)\n", "missing.md"},
+		{"nested image link", "[![badge](ok.png)](missing.md)\n", "missing.md"},
+		{"nested image target", "[![badge](missing.png)](ok.png)\n", "missing.png"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := verifyRoot(t)
+			writeFile(t, root, "README.md", tc.content)
+			writeFile(t, root, "ok.png", "image")
+			writeFile(t, root, "ok.md", "ok")
+			out, err := run(t, root)
+			if err == nil || !strings.Contains(out, tc.missing) {
+				t.Fatalf("expected broken link %s and non-zero exit: %v, output %q", tc.missing, err, out)
+			}
+		})
+	}
+
+	t.Run("tracked non-ASCII filename", func(t *testing.T) {
+		root := verifyRoot(t)
+		writeFile(t, root, "docs/案内.md", "[x](missing.md)\n")
+		for _, args := range [][]string{{"init", "-q"}, {"config", "--local", "core.quotePath", "true"}, {"add", "docs/案内.md"}} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = root
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v, output %q", args, err, out)
+			}
+		}
+		config := exec.Command("git", "config", "--local", "--get", "core.quotePath")
+		config.Dir = root
+		if out, err := config.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "true" {
+			t.Fatalf("local core.quotePath must be true: %v, output %q", err, out)
+		}
+		out, err := run(t, root)
+		if err == nil || !strings.Contains(out, "missing.md") {
+			t.Fatalf("expected tracked file broken link and non-zero exit: %v, output %q", err, out)
+		}
+	})
+
+	t.Run("untracked fixture inside parent repository", func(t *testing.T) {
+		parent := t.TempDir()
+		cmd := exec.Command("git", "init", "-q", parent)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v, output %q", err, out)
+		}
+		tmp := filepath.Join(parent, "tmp")
+		if err := os.Mkdir(tmp, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", tmp)
+		root, err := os.MkdirTemp(tmp, "fixture-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		setupVerifyRoot(t, root)
+		writeFile(t, root, "README.md", "[broken](docs/missing.md)\n")
+		out, err := run(t, root)
+		if err == nil || !strings.Contains(out, "docs/missing.md") {
+			t.Fatalf("expected untracked broken link and non-zero exit: %v, output %q", err, out)
+		}
+	})
+
+}
+
 // verifyRoot は、検証スクリプトだけを置いた一時のリポジトリ直下を作る。verify.sh は自分の場所の1つ上を直下とみなすので、
 // 実際の作業ツリーを走査しない。
 func verifyRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	setupVerifyRoot(t, root)
+	return root
+}
+
+func setupVerifyRoot(t *testing.T, root string) {
 	t.Helper()
 	scripts, err := filepath.Abs(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "scripts"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"verify.sh", "check-go-quality.sh"} {
+	for _, name := range []string{"verify.sh", "check-go-quality.sh", "check-docs.sh"} {
 		if err := os.Symlink(filepath.Join(scripts, name), filepath.Join(root, "scripts", name)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return root
 }

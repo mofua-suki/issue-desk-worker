@@ -240,11 +240,3 @@ func verifyAppleAccess(ctx context.Context, c fleetconfig.Configuration, g *gite
 }
 
 func encode(v any) json.RawMessage { data, _ := json.Marshal(v); return data }
-
-func clip(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
-		return string(r[:n])
-	}
-	return s
-}

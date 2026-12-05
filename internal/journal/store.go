@@ -46,6 +46,16 @@ type AppliedEdits struct {
 	WorkerID    string    `json:"workerId"`
 }
 
+type CompletedReview struct {
+	Provider string          `json:"provider"`
+	Answer   json.RawMessage `json:"answer"`
+}
+
+type ReviewPair struct {
+	InputHash string             `json:"inputHash"`
+	Completed [2]CompletedReview `json:"completed"`
+}
+
 type ReviewUsageRecovery struct {
 	Head      string `json:"head"`
 	Base      string `json:"base"`
@@ -58,6 +68,13 @@ type FixedTestRun struct {
 	FinishedAt time.Time `json:"finishedAt"`
 	Result     string    `json:"result"`
 	Failures   int       `json:"failures"`
+}
+
+// ImplementationTurn tracks the 1-based count of implementation AI calls within a dispatch.
+type ImplementationTurn struct {
+	Generation int   `json:"generation"`
+	Epoch      int64 `json:"epoch"`
+	Count      int   `json:"count"`
 }
 
 type Record struct {
@@ -88,6 +105,7 @@ type Record struct {
 	loaded                          bool
 	freshlySaved                    bool
 	ReviewBaseline                  *ReviewBaseline      `json:"reviewBaseline,omitempty"`
+	ReviewPair                      *ReviewPair          `json:"reviewPair,omitempty"`
 	ReviewUsageRecovery             *ReviewUsageRecovery `json:"reviewUsageRecovery,omitempty"`
 	CarriedHeldReview               *CarriedHeldReview   `json:"carriedHeldReview,omitempty"`
 	// Add rounds only through AddReviewRound so ReviewCounts stays accurate.
@@ -164,13 +182,14 @@ type Record struct {
 	// GenerationTrigger is why the current implementation generation started (see execution.generation_trigger.go).
 	GenerationTrigger *GenerationTrigger `json:"generationTrigger,omitempty"`
 	// UsageTrigger is the trigger already sent for the usage rows' generation (Generation is the row generation).
-	UsageTrigger  *GenerationTrigger `json:"usageTrigger,omitempty"`
-	ProviderHold  json.RawMessage    `json:"providerHold,omitempty"`
-	Usage         []json.RawMessage  `json:"usage"`
-	UsageSent     int                `json:"usageSent"`
-	Limits        []json.RawMessage  `json:"limits,omitempty"`
-	WeightedUsage float64            `json:"weightedUsage"`
-	UpdatedAt     time.Time          `json:"updatedAt"`
+	UsageTrigger       *GenerationTrigger  `json:"usageTrigger,omitempty"`
+	ImplementationTurn *ImplementationTurn `json:"implementationTurn,omitempty"`
+	ProviderHold       json.RawMessage     `json:"providerHold,omitempty"`
+	Usage              []json.RawMessage   `json:"usage"`
+	UsageSent          int                 `json:"usageSent"`
+	Limits             []json.RawMessage   `json:"limits,omitempty"`
+	WeightedUsage      float64             `json:"weightedUsage"`
+	UpdatedAt          time.Time           `json:"updatedAt"`
 }
 
 // StartHistory is local evidence; it is never reconstructed from a remote checkpoint.

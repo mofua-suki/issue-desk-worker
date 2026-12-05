@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"issue-desk-worker/internal/journal"
@@ -69,11 +70,12 @@ func (e *Executor) retryClaudeWithAPIKey(ctx context.Context, d Descriptor, r *j
 		return original, err
 	}
 	answer, callErr := e.Call(ctx, request)
+	size := callUsageSize(ctx, request.Prompt, false)
 	if err := e.recordCallHold(request, callErr); err != nil {
-		return providers.Answer{}, err
+		return providers.Answer{}, errors.Join(err, e.recordUsage(r, d, request.Settings, step, answer, size))
 	}
 	if err := e.recordEnvironmentHold(callErr); err != nil {
-		return providers.Answer{}, err
+		return providers.Answer{}, errors.Join(err, e.recordUsage(r, d, request.Settings, step, answer, size))
 	}
 	if !d.reportOnly && answer.Session != "" {
 		r.Session = answer.Session
@@ -82,7 +84,7 @@ func (e *Executor) retryClaudeWithAPIKey(ctx context.Context, d Descriptor, r *j
 	if callErr == nil {
 		r.ProviderHold = nil
 	}
-	if err := e.recordUsage(r, d, request.Settings, step, answer, callUsageSize(ctx, request.Prompt, false)); err != nil {
+	if err := e.recordUsage(r, d, request.Settings, step, answer, size); err != nil {
 		r.ProviderHold = originalHold
 		return providers.Answer{}, err
 	}

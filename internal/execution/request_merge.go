@@ -76,6 +76,36 @@ type mergeRequestPayload struct {
 	ApprovalRequest string `json:"approvalRequest"`
 }
 
+func (e *Executor) cancelledMergeResult(ctx context.Context, progress *requestProgress) (map[string]any, error) {
+	switch progress.Stage {
+	case "claimed":
+		return map[string]any{"status": "cancelled", "message": "マージ送信前に取り消されました"}, nil
+	case "posted":
+	default:
+		return nil, nil
+	}
+	r := progress.Request
+	// The posted checkpoint is written with the PR refs and the tested head.
+	// Missing refs cannot be reconstructed from the current PR.
+	if !gitwork.ValidSHA(progress.Head) || !gitwork.ValidBranchShape(progress.Branch) || !gitwork.ValidBranchShape(progress.Base) {
+		return nil, fmt.Errorf("依頼%sの送信済みマージ記録にhead・base・branchが揃っていません", r.ID)
+	}
+	var p mergeRequestPayload
+	if err := json.Unmarshal(r.Payload, &p); err != nil {
+		return nil, err
+	}
+	pull, err := e.Gitea.Pull(ctx, r.Repo, p.Number)
+	if err != nil || !pull.Merged {
+		// posted is saved before sending. An unmerged read cannot resolve an in-flight send.
+		return nil, err
+	}
+	result, err := e.postedMergeOutcome(ctx, progress, pull, p.Number, progress.Branch, progress.Base, progress.Head)
+	if result["status"] == "merged" {
+		return result, nil
+	}
+	return nil, err
+}
+
 // readMergeRequest validates the request against the PR and the repository.
 // It returns no merge with the result when the request ends here.
 func (e *Executor) readMergeRequest(ctx context.Context, progress *requestProgress) (*requestedMerge, map[string]any, error) {
@@ -107,14 +137,7 @@ func (e *Executor) readMergeRequest(ctx context.Context, progress *requestProgre
 		return nil, refusal("保存済みheadが不正です"), nil
 	}
 	if progress.Stage == "posted" {
-		ancestor := func(commit string) (bool, error) {
-			w, err := e.requestMergeWorkspace(ctx, r, repo.DefaultBranch, repo.DefaultBranch)
-			if err != nil {
-				return false, err
-			}
-			return mergeCommitDescendsFrom(ctx, w, sentHead, commit)
-		}
-		result, err := mergeOutcome(pull, p.Number, r.Repo, branch, repo.DefaultBranch, sentHead, "指定headのfast-forwardマージを確認できません", progress.MergeError, ancestor)
+		result, err := e.postedMergeOutcome(ctx, progress, pull, p.Number, branch, repo.DefaultBranch, sentHead)
 		return nil, result, err
 	}
 
@@ -133,6 +156,18 @@ func (e *Executor) readMergeRequest(ctx context.Context, progress *requestProgre
 	m.who = map[string]any{"requestId": r.ID}
 	e.addNativeTestGate(r.Repo, m.who)
 	return m, nil, nil
+}
+
+func (e *Executor) postedMergeOutcome(ctx context.Context, progress *requestProgress, pull gitea.Pull, number int64, branch, base, head string) (map[string]any, error) {
+	r := progress.Request
+	ancestor := func(commit string) (bool, error) {
+		w, err := e.requestMergeWorkspace(ctx, r, base, base)
+		if err != nil {
+			return false, err
+		}
+		return mergeCommitDescendsFrom(ctx, w, head, commit)
+	}
+	return mergeOutcome(pull, number, r.Repo, branch, base, head, "指定headのfast-forwardマージを確認できません", progress.MergeError, ancestor)
 }
 
 // acquireTurn asks for the repository's merge turn and, when granted,

@@ -229,6 +229,29 @@ func TestDeliveredCommandDoesNotBlockChangedDesiredWhileWaiting(t *testing.T) {
 	}
 }
 
+func TestDrainIsReleasedWhenDeliveryDisappearsWhileWaiting(t *testing.T) {
+	f := newUpdateFixture(t)
+	r := f.Runtime
+	if err := r.updateCycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.Drain == nil || f.Starts != 0 {
+		t.Fatal("drain was not set while waiting")
+	}
+	f.OnSnapshot = func(s *imageSnapshot) { s.Desired = nil }
+	f.Now = f.Now.Add(time.Minute)
+	if err := r.updateCycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var state *UpdateState
+	if err := r.load("state.json", &state); err != nil || state != nil {
+		t.Fatalf("state kept after delivery disappeared: state=%+v err=%v", state, err)
+	}
+	if f.Drain != nil || f.Starts != 0 {
+		t.Fatalf("drain kept or update ran: drain=%v starts=%d", f.Drain, f.Starts)
+	}
+}
+
 func TestImageUpdatePersistsDrainAndRetriesReportWithoutRepeatingUpdate(t *testing.T) {
 	f := newUpdateFixture(t)
 	r := f.Runtime

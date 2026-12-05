@@ -299,6 +299,7 @@ func antigravityMetadata(root map[string]json.RawMessage, answer *Answer) {
 			break
 		}
 	}
+	answer.Usage.Calls = nonnegativeInt(root["num_turns"])
 
 	for _, key := range []string{"denied_actions", "deniedActions"} {
 		if raw, ok := root[key]; ok && string(raw) != "null" {
